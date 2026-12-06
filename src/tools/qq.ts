@@ -1,16 +1,22 @@
+import { departmentLabel } from "bitnp-authz";
 import { Type } from "typebox";
 
 import { searchQFaceCatalog } from "../gateway/qface.ts";
-import { isAdmin } from "./access.ts";
 import { resolveAuthorizedChat } from "./chat.ts";
 import { defineTool } from "./define.ts";
+import { isAdmin } from "./types.ts";
+
+const paginate = <T>(items: readonly T[], page: number, pageSize: number) => ({
+  total: items.length,
+  page,
+  items: items.slice((page - 1) * pageSize, page * pageSize),
+});
 
 export const qqDirectoryTool = defineTool({
   name: "qq_directory",
   description:
-    "查询已连接的 QQ 群列表（groups）、指定群成员（members）、好友列表（friends），或按姓名/昵称/群名片/QQ 号跨通行证、好友及共同群查找联系人（users），返回 g_*/u_* 引用句柄。",
-  available: (services) =>
-    services.gateway.configured || services.directory.enabled,
+    "查询 QQ 群列表（groups）、指定群成员（members，可按 role 过滤且传 includeIdentity=true 批量联查 Keycloak 姓名与职务）、好友列表（friends）或跨来源查找联系人（users），返回 g_*/u_* 句柄。",
+  available: (s) => s.gateway.configured || s.directory.enabled,
   parameters: Type.Object(
     {
       scope: Type.Union([
@@ -21,18 +27,24 @@ export const qqDirectoryTool = defineTool({
       ]),
       groupRef: Type.Optional(Type.String()),
       query: Type.Optional(Type.String()),
+      role: Type.Optional(
+        Type.Union([
+          Type.Literal("owner"),
+          Type.Literal("admin"),
+          Type.Literal("member"),
+        ]),
+      ),
+      includeIdentity: Type.Optional(Type.Boolean()),
       page: Type.Optional(Type.Integer({ minimum: 1 })),
-      pageSize: Type.Optional(Type.Integer({ minimum: 1, maximum: 60 })),
+      pageSize: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
     },
     { additionalProperties: false },
   ),
   execute: async (args, ctx) => {
     const { gateway, directory } = ctx.services;
     const { ids } = ctx;
-
     const page = args.page ?? 1;
     const pageSize = args.pageSize ?? 30;
-    const offset = (page - 1) * pageSize;
     const rawQuery = args.query?.trim() ?? "";
     const kw = rawQuery.toLowerCase();
 
@@ -56,95 +68,101 @@ export const qqDirectoryTool = defineTool({
         }
       >();
 
-      function addMatch(
+      function add(
         qq: string,
         name: string,
         source: string,
         extra?: { positions?: string[]; groupName?: string },
       ) {
-        const cleanQQ = qq.trim();
+        const clean = qq.trim();
 
-        if (!cleanQQ) {
+        if (!clean) {
           return;
         }
 
-        const existing = byQQ.get(cleanQQ);
+        const cur = byQQ.get(clean);
 
-        if (existing) {
-          existing.sources.add(source);
-          if (extra?.positions?.length && !existing.positions?.length) {
-            existing.positions = extra.positions;
+        if (cur) {
+          cur.sources.add(source);
+          if (extra?.positions?.length && !cur.positions?.length) {
+            cur.positions = extra.positions;
           }
 
-          if (extra?.groupName && !existing.groups.includes(extra.groupName)) {
-            existing.groups.push(extra.groupName);
+          if (extra?.groupName && !cur.groups.includes(extra.groupName)) {
+            cur.groups.push(extra.groupName);
           }
-
-          return;
+        } else {
+          byQQ.set(clean, {
+            userRef: ids.userRef(clean),
+            name: name.trim() || clean,
+            sources: new Set([source]),
+            ...(extra?.positions?.length ? { positions: extra.positions } : {}),
+            groups: extra?.groupName ? [extra.groupName] : [],
+          });
         }
-
-        byQQ.set(cleanQQ, {
-          userRef: ids.userRef(cleanQQ),
-          name: name.trim() || cleanQQ,
-          sources: new Set([source]),
-          ...(extra?.positions?.length ? { positions: extra.positions } : {}),
-          groups: extra?.groupName ? [extra.groupName] : [],
-        });
       }
 
-      if (directory.enabled) {
-        const kcMatches = await directory
-          .searchMembers(rawQuery)
-          .catch(() => []);
+      const [kcMatches, friends] = await Promise.all([
+        directory.enabled
+          ? directory.searchMembers(rawQuery).catch(() => [])
+          : Promise.resolve([]),
+        gateway.configured
+          ? gateway.getFriendList().catch(() => [])
+          : Promise.resolve([]),
+      ]);
 
-        for (const user of kcMatches) {
-          if (user.qq) {
-            addMatch(user.qq, user.name, "keycloak", {
-              positions: user.permissions.positions.map((p) => p.label),
-            });
-          }
+      for (const u of kcMatches) {
+        if (u.qq) {
+          add(u.qq, u.name, "keycloak", {
+            positions: u.permissions.positions.map((p) => p.label),
+          });
+        }
+      }
+
+      for (const f of friends) {
+        const qq = String(f.user_id);
+
+        if (
+          `${f.remark || ""} ${f.nickname} ${qq}`.toLowerCase().includes(kw)
+        ) {
+          add(qq, f.remark || f.nickname, "friend");
         }
       }
 
       if (gateway.configured) {
-        const friends = await gateway.getFriendList().catch(() => []);
-
-        for (const f of friends) {
-          const qq = String(f.user_id);
-          const text = `${f.remark || ""} ${f.nickname} ${qq}`.toLowerCase();
-
-          if (text.includes(kw)) {
-            addMatch(qq, f.remark || f.nickname, "friend");
-          }
-        }
-
-        const groupsToScan = args.groupRef
+        const groups = args.groupRef
           ? [
               (() => {
-                const resolved = resolveAuthorizedChat(ctx, args.groupRef);
+                const r = resolveAuthorizedChat(ctx, args.groupRef);
 
-                if (resolved.kind !== "group") {
+                if (r.kind !== "group") {
                   throw new Error("groupRef 必须指向 QQ 群");
                 }
 
-                return { group_id: Number(resolved.chatId), group_name: "" };
+                return { group_id: Number(r.chatId), group_name: "" };
               })(),
             ]
           : byQQ.size === 0
             ? await gateway.getGroupList().catch(() => [])
             : [];
 
-        for (const g of groupsToScan) {
-          const members = await gateway
-            .getGroupMemberList(String(g.group_id))
-            .catch(() => []);
+        const scanned = await Promise.all(
+          groups.map(async (g) => ({
+            g,
+            members: await gateway
+              .getGroupMemberList(String(g.group_id))
+              .catch(() => []),
+          })),
+        );
 
+        for (const { g, members } of scanned) {
           for (const m of members) {
             const qq = String(m.user_id);
-            const text = `${m.card || ""} ${m.nickname} ${qq}`.toLowerCase();
 
-            if (text.includes(kw)) {
-              addMatch(qq, m.card?.trim() || m.nickname, "group_member", {
+            if (
+              `${m.card || ""} ${m.nickname} ${qq}`.toLowerCase().includes(kw)
+            ) {
+              add(qq, m.card?.trim() || m.nickname, "group_member", {
                 groupName: g.group_name || undefined,
               });
             }
@@ -152,19 +170,17 @@ export const qqDirectoryTool = defineTool({
         }
       }
 
-      const items = [...byQQ.values()].map((entry) => ({
-        userRef: entry.userRef,
-        name: entry.name,
-        sources: [...entry.sources],
-        ...(entry.positions ? { positions: entry.positions } : {}),
-        ...(entry.groups.length > 0 ? { sharedGroups: entry.groups } : {}),
-      }));
-
-      return {
-        total: items.length,
+      return paginate(
+        [...byQQ.values()].map((e) => ({
+          userRef: e.userRef,
+          name: e.name,
+          sources: [...e.sources],
+          ...(e.positions ? { positions: e.positions } : {}),
+          ...(e.groups.length > 0 ? { sharedGroups: e.groups } : {}),
+        })),
         page,
-        items: items.slice(offset, offset + pageSize),
-      };
+        pageSize,
+      );
     }
 
     if (!gateway.configured) {
@@ -176,20 +192,19 @@ export const qqDirectoryTool = defineTool({
         throw new Error("仅管理员或网协管理层可查询机器人所在的 QQ 群列表");
       }
 
-      const all = await gateway.getGroupList();
-      const filtered = kw
-        ? all.filter((g) => g.group_name.toLowerCase().includes(kw))
-        : all;
+      const filtered = (await gateway.getGroupList()).filter(
+        (g) => !kw || g.group_name.toLowerCase().includes(kw),
+      );
 
-      return {
-        total: filtered.length,
-        page,
-        items: filtered.slice(offset, offset + pageSize).map((g) => ({
+      return paginate(
+        filtered.map((g) => ({
           groupRef: ids.groupRef(String(g.group_id)),
           name: g.group_name,
           memberCount: g.member_count ?? null,
         })),
-      };
+        page,
+        pageSize,
+      );
     }
 
     if (args.scope === "friends") {
@@ -197,21 +212,19 @@ export const qqDirectoryTool = defineTool({
         throw new Error("仅管理员或网协管理层可查询机器人好友列表");
       }
 
-      const all = await gateway.getFriendList();
-      const filtered = kw
-        ? all.filter((f) =>
-            `${f.remark || ""} ${f.nickname}`.toLowerCase().includes(kw),
-          )
-        : all;
+      const filtered = (await gateway.getFriendList()).filter(
+        (f) =>
+          !kw || `${f.remark || ""} ${f.nickname}`.toLowerCase().includes(kw),
+      );
 
-      return {
-        total: filtered.length,
-        page,
-        items: filtered.slice(offset, offset + pageSize).map((f) => ({
+      return paginate(
+        filtered.map((f) => ({
           userRef: ids.userRef(String(f.user_id)),
           nickname: f.remark || f.nickname,
         })),
-      };
+        page,
+        pageSize,
+      );
     }
 
     const resolved = resolveAuthorizedChat(ctx, args.groupRef);
@@ -220,23 +233,51 @@ export const qqDirectoryTool = defineTool({
       throw new Error("查询群成员需要提供 groupRef 或在群聊内调用");
     }
 
-    const all = await gateway.getGroupMemberList(resolved.chatId);
-    const filtered = kw
-      ? all.filter((m) =>
+    const filtered = (await gateway.getGroupMemberList(resolved.chatId)).filter(
+      (m) =>
+        (!args.role || (m.role ?? "member") === args.role) &&
+        (!kw ||
           `${m.card || ""} ${m.nickname} ${m.role || ""}`
             .toLowerCase()
-            .includes(kw),
-        )
-      : all;
+            .includes(kw)),
+    );
+    const paged = paginate(filtered, page, pageSize);
+    const identities =
+      args.includeIdentity && directory.enabled
+        ? await Promise.all(
+            paged.items.map((m) =>
+              directory.byQQ(String(m.user_id)).catch(() => null),
+            ),
+          )
+        : null;
 
     return {
-      total: filtered.length,
-      page,
-      items: filtered.slice(offset, offset + pageSize).map((m) => ({
-        userRef: ids.userRef(String(m.user_id)),
-        name: m.card?.trim() || m.nickname,
-        role: m.role ?? "member",
-      })),
+      total: paged.total,
+      page: paged.page,
+      items: paged.items.map((m, i) => {
+        const kc = identities?.[i];
+
+        return {
+          userRef: ids.userRef(String(m.user_id)),
+          name: m.card?.trim() || m.nickname,
+          role: m.role ?? "member",
+          ...(identities
+            ? {
+                keycloak: kc
+                  ? {
+                      name: kc.name,
+                      admitted: kc.permissions.admitted,
+                      manager: kc.permissions.manager,
+                      departments: kc.permissions.accessDepartments.map((d) =>
+                        departmentLabel(d),
+                      ),
+                      positions: kc.permissions.positions.map((p) => p.label),
+                    }
+                  : null,
+              }
+            : {}),
+        };
+      }),
     };
   },
 });
@@ -244,7 +285,7 @@ export const qqDirectoryTool = defineTool({
 export const searchQqEmojisTool = defineTool({
   name: "search_qq_emojis",
   description:
-    '检索全部 380+ QQNT 官方原生表情及 53 个白名单 Unicode 回应 Emoji（支持按中文名称、关键词联想词、Emoji 字符或数字 ID 搜索）。查到后在最终回复 JSON 的 units 中使用 kind="qq_reaction"（不要把 qq_reaction 当工具调用）。',
+    '检索 380+ QQNT 官方表情及常用 Unicode 回应 Emoji。查到后在最终回复 JSON 的 units 中使用 kind="qq_reaction"。',
   parameters: Type.Object(
     {
       query: Type.Optional(Type.String()),
@@ -259,8 +300,8 @@ export const searchQqEmojisTool = defineTool({
 export const recallMessageTool = defineTool({
   name: "recall_message",
   description:
-    "撤回 QQ 消息（调用 OneBot delete_msg）。树莓娘发错话/发错图、或管理员要求撤回时调用：传 messageRef（上下文里的 quoteRef / replyToQuoteRef 等 m_* 句柄）可撤回指定消息；省略 messageRef 时自动撤回目标会话中树莓娘最近一条未撤回消息。权限：撤回他人消息或跨会话撤回仅管理员可用（且撤回他人群消息需机器人具备群主/群管理权限）；撤回自己发的消息受 QQ 2 分钟时限约束。",
-  available: (services) => services.gateway.configured,
+    "撤回 QQ 消息：传 messageRef 撤回指定消息，省略则撤回目标会话树莓娘最近一条消息。撤回他人消息或跨会话撤回仅管理员可用。",
+  available: (s) => s.gateway.configured,
   mutating: true,
   parameters: Type.Object(
     {
@@ -272,35 +313,27 @@ export const recallMessageTool = defineTool({
   execute: async (args, ctx) => {
     const { store, gateway } = ctx.services;
     const admin = isAdmin(ctx.actor);
-
     let target = null;
 
     if (args.messageRef?.trim()) {
       const meta = ctx.ids.resolveMessageMeta(args.messageRef.trim());
-      const targetChatKey = meta.chatKey ?? ctx.actor.chatKey;
+      const chatKey = meta.chatKey ?? ctx.actor.chatKey;
 
-      if (targetChatKey !== ctx.actor.chatKey && !admin) {
+      if (chatKey !== ctx.actor.chatKey && !admin) {
         throw new Error("仅管理员或网协管理层可跨会话撤回消息");
       }
 
-      target = await store.messages.findByOnebotId(targetChatKey, meta.rawId);
+      target = await store.messages.findByOnebotId(chatKey, meta.rawId);
       if (!target) {
         throw new Error(`未找到消息 ${args.messageRef}`);
       }
     } else {
       const chat = resolveAuthorizedChat(ctx, args.targetRef);
-      const recent = await store.messages.recent(chat.targetChatKey, 30);
 
-      for (let i = recent.length - 1; i >= 0; i -= 1) {
-        const msg = recent[i]!;
-
-        if (msg.isBot && msg.recalledAt === null) {
-          target = msg;
-
-          break;
-        }
-      }
-
+      target =
+        (await store.messages.recent(chat.targetChatKey, 30)).findLast(
+          (m) => m.isBot && m.recalledAt === null,
+        ) ?? null;
       if (!target) {
         throw new Error("近期没有可撤回的树莓娘消息");
       }
@@ -320,12 +353,13 @@ export const recallMessageTool = defineTool({
       }
     }
 
+    const messageRef = ctx.ids.messageRef(
+      target.onebotMessageId,
+      target.chatKey,
+    );
+
     if (target.recalledAt !== null) {
-      return {
-        ok: true,
-        alreadyRecalled: true,
-        messageRef: ctx.ids.messageRef(target.onebotMessageId, target.chatKey),
-      };
+      return { ok: true, alreadyRecalled: true, messageRef };
     }
 
     await gateway.recallMessage(target.onebotMessageId);
@@ -339,8 +373,22 @@ export const recallMessageTool = defineTool({
       ok: true,
       recalled: true,
       isBotMessage: target.isBot,
-      messageRef: ctx.ids.messageRef(target.onebotMessageId, target.chatKey),
+      messageRef,
       preview: target.text.slice(0, 80),
     };
   },
+});
+
+export const shortenUrlTool = defineTool({
+  name: "shorten_url",
+  description: "通过 BITNP 短链服务（p.bitnp.net）缩短较长的 http/https 链接。",
+  available: (s) => s.shortlink.enabled,
+  parameters: Type.Object(
+    { url: Type.String({ minLength: 1, maxLength: 2048 }) },
+    { additionalProperties: false },
+  ),
+  execute: async (args, ctx) => ({
+    originalUrl: args.url.trim(),
+    shortUrl: await ctx.services.shortlink.shorten(args.url),
+  }),
 });

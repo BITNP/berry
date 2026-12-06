@@ -21,6 +21,8 @@ const FALLBACK_COLORS = [
   "#b91c1c",
 ];
 
+const TTL_MS = 24 * 60 * 60 * 1000;
+
 function buildFallbackSvg(label: string): CachedAvatar {
   const clean = label.replace(/[^0-9A-Z\u4E00-\u9FA5]/gi, "");
   const badge = (clean.slice(-2) || "QQ").toUpperCase();
@@ -39,10 +41,9 @@ function buildFallbackSvg(label: string): CachedAvatar {
   };
 }
 
-const TTL_MS = 24 * 60 * 60 * 1000;
-
 export class AvatarCache {
   #avatarsDir: string;
+  #dirReady = false;
   #pending = new Map<string, Promise<CachedAvatar>>();
 
   constructor(store: Store) {
@@ -57,10 +58,10 @@ export class AvatarCache {
     }
 
     const key = `${kind}:${cleanId}`;
-    const pending = this.#pending.get(key);
+    const existing = this.#pending.get(key);
 
-    if (pending) {
-      return pending;
+    if (existing) {
+      return existing;
     }
 
     const req = this.#load(kind, cleanId).finally(() => {
@@ -73,7 +74,6 @@ export class AvatarCache {
   }
 
   async #load(kind: "user" | "group", id: string): Promise<CachedAvatar> {
-    await mkdir(this.#avatarsDir, { recursive: true });
     const imgPath = join(this.#avatarsDir, `${kind}-${id}.bin`);
     const metaPath = join(this.#avatarsDir, `${kind}-${id}.json`);
 
@@ -86,6 +86,8 @@ export class AvatarCache {
       const meta = JSON.parse(metaRaw) as { contentType?: string };
 
       if (Date.now() - info.mtimeMs < TTL_MS && meta.contentType) {
+        this.#dirReady = true;
+
         return { contentType: meta.contentType, data };
       }
     } catch {
@@ -109,6 +111,11 @@ export class AvatarCache {
         const contentType = detected?.mime ?? "";
 
         if (/^image\/(?:jpeg|png|gif|webp|avif)$/i.test(contentType)) {
+          if (!this.#dirReady) {
+            await mkdir(this.#avatarsDir, { recursive: true });
+            this.#dirReady = true;
+          }
+
           await Promise.all([
             writeFile(imgPath, data),
             writeFile(metaPath, JSON.stringify({ contentType }), "utf8"),

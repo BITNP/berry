@@ -1,3 +1,6 @@
+export type TagType =
+  "default" | "info" | "success" | "warning" | "error" | "primary";
+
 export interface LlmToolCallItem {
   id?: string;
   name: string;
@@ -135,15 +138,9 @@ export interface MessageTraceSummary {
 
 export interface ParsedDialogUnit {
   kind: "qq_reply" | "qq_reaction" | "qq_forward" | "qq_poke" | "qq_image";
-  text?: string;
-  title?: string;
-  emojiId?: string;
-  userRef?: string;
-  stickerId?: number;
-  remove?: boolean;
-  quoteMessageId?: string;
-  targetRef?: string;
-  itemCount?: number;
+  label: string;
+  tagType: TagType;
+  summary: string;
 }
 
 export function formatDurationHuman(ms: number): string {
@@ -158,57 +155,115 @@ export function formatDurationHuman(ms: number): string {
   return `${Math.round(ms)}ms`;
 }
 
-export function parseDialogUnits(
+const OUTCOME_TAG: Record<TraceOutcome["kind"], TagType> = {
+  reply: "primary",
+  reaction: "info",
+  vision: "info",
+  memory: "success",
+  error: "error",
+  silent: "default",
+  ignore: "default",
+  other: "default",
+};
+
+export const outcomeTagType = (kind: TraceOutcome["kind"]): TagType =>
+  OUTCOME_TAG[kind] ?? "default";
+
+export function gateActionMeta(
+  action: string | null | undefined,
+  prefix = "",
+): { label: string; type: "primary" | "success" | "default" } | null {
+  if (action === "reply") {
+    return { label: `${prefix}回复`, type: "primary" };
+  }
+
+  if (action === "memory") {
+    return { label: `${prefix}记忆`, type: "success" };
+  }
+
+  if (action === "ignore") {
+    return { label: `${prefix}忽略`, type: "default" };
+  }
+
+  return null;
+}
+
+function tryJsonObject(
   raw: string | null | undefined,
-): ParsedDialogUnit[] | null {
-  if (!raw?.trim().startsWith("{")) {
+): Record<string, unknown> | null {
+  const trimmed = raw?.trim();
+
+  if (!trimmed?.startsWith("{")) {
     return null;
   }
 
   try {
-    const parsed = JSON.parse(raw) as {
-      units?: {
-        kind?: string;
-        text?: string;
-        title?: string;
-        emojiId?: string;
-        userRef?: string;
-        stickerId?: number;
-        remove?: boolean;
-        quoteMessageId?: string;
-        targetRef?: string;
-        items?: unknown[];
-      }[];
-    };
+    const parsed: unknown = JSON.parse(trimmed);
 
-    if (!Array.isArray(parsed.units)) {
-      return null;
-    }
-
-    return parsed.units
-      .filter(
-        (u) =>
-          u.kind === "qq_reply" ||
-          u.kind === "qq_reaction" ||
-          u.kind === "qq_forward" ||
-          u.kind === "qq_poke" ||
-          u.kind === "qq_image",
-      )
-      .map((u) => ({
-        kind: u.kind as ParsedDialogUnit["kind"],
-        text: u.text,
-        title: u.title,
-        emojiId: u.emojiId,
-        userRef: u.userRef,
-        stickerId: typeof u.stickerId === "number" ? u.stickerId : undefined,
-        remove: u.remove,
-        quoteMessageId: u.quoteMessageId,
-        targetRef: u.targetRef,
-        itemCount: Array.isArray(u.items) ? u.items.length : undefined,
-      }));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }
+}
+
+export function parseDialogUnits(
+  raw: string | null | undefined,
+): ParsedDialogUnit[] | null {
+  const parsed = tryJsonObject(raw);
+
+  if (!parsed || !Array.isArray(parsed.units)) {
+    return null;
+  }
+
+  const out: ParsedDialogUnit[] = [];
+
+  for (const u of parsed.units as Record<string, unknown>[]) {
+    if (u.kind === "qq_reply") {
+      out.push({
+        kind: "qq_reply",
+        label: "发送回复",
+        tagType: "primary",
+        summary: String(u.text ?? ""),
+      });
+    } else if (u.kind === "qq_forward") {
+      const count = Array.isArray(u.items) ? u.items.length : 0;
+
+      out.push({
+        kind: "qq_forward",
+        label: `合并转发 (${count})`,
+        tagType: "primary",
+        summary: String(u.title ?? u.text ?? ""),
+      });
+    } else if (u.kind === "qq_reaction") {
+      out.push({
+        kind: "qq_reaction",
+        label: u.remove ? "取消表情" : "贴表情",
+        tagType: "info",
+        summary: String(u.emojiId ?? ""),
+      });
+    } else if (u.kind === "qq_poke") {
+      out.push({
+        kind: "qq_poke",
+        label: "戳一戳",
+        tagType: "info",
+        summary: u.userRef ? `戳了戳 ${String(u.userRef)}` : "戳了戳对方",
+      });
+    } else if (u.kind === "qq_image") {
+      out.push({
+        kind: "qq_image",
+        label: "发送表情包",
+        tagType: "info",
+        summary:
+          typeof u.stickerId === "number"
+            ? `表情包 #${u.stickerId}`
+            : "发送图片",
+      });
+    }
+  }
+
+  return out;
 }
 
 export function parseGateDecisionsFromResponse(raw: string | null | undefined):
@@ -219,74 +274,37 @@ export function parseGateDecisionsFromResponse(raw: string | null | undefined):
       reason?: string;
     }[]
   | null {
-  if (!raw?.trim().startsWith("{")) {
+  const parsed = tryJsonObject(raw);
+
+  if (!parsed || !Array.isArray(parsed.decisions)) {
     return null;
   }
 
-  try {
-    const parsed = JSON.parse(raw) as {
-      decisions?: {
-        messageId?: number;
-        action?: string;
-        confidence?: number;
-        reason?: string;
-      }[];
-    };
-
-    if (!Array.isArray(parsed.decisions)) {
-      return null;
-    }
-
-    return parsed.decisions.map((d) => ({
-      messageId: d.messageId,
-      action: d.action ?? "ignore",
-      confidence: d.confidence,
-      reason: d.reason,
-    }));
-  } catch {
-    return null;
-  }
+  return (parsed.decisions as Record<string, unknown>[]).map((d) => ({
+    messageId: typeof d.messageId === "number" ? d.messageId : undefined,
+    action: typeof d.action === "string" ? d.action : "ignore",
+    confidence: typeof d.confidence === "number" ? d.confidence : undefined,
+    reason: typeof d.reason === "string" ? d.reason : undefined,
+  }));
 }
 
-export function parseSubagentOutput(
+export function parseSubagentBrief(
   raw: string | null | undefined,
-): { brief: string; references: string[] } | null {
-  if (!raw?.trim().startsWith("{")) {
-    return null;
-  }
+): string | null {
+  const parsed = tryJsonObject(raw);
 
-  try {
-    const parsed = JSON.parse(raw) as {
-      brief?: unknown;
-      references?: unknown;
-    };
-
-    if (typeof parsed.brief !== "string" || !parsed.brief.trim()) {
-      return null;
-    }
-
-    return {
-      brief: parsed.brief.trim(),
-      references: Array.isArray(parsed.references)
-        ? parsed.references.filter((r): r is string => typeof r === "string")
-        : [],
-    };
-  } catch {
-    return null;
-  }
+  return typeof parsed?.brief === "string" && parsed.brief.trim()
+    ? parsed.brief.trim()
+    : null;
 }
 
 const PURPOSE_META: Record<
   string,
-  {
-    label: string;
-    type: "default" | "info" | "success" | "warning" | "primary";
-  }
+  { label: string; type: Exclude<TagType, "error"> }
 > = {
   "dialog": { label: "主对话", type: "primary" },
-  "subagent": { label: "子代理", type: "info" },
+  "subagent": { label: "子代理（全部）", type: "info" },
   "subagent:chat_analyst": { label: "子代理：聊天记录分析", type: "info" },
-  "subagent:code_analyst": { label: "子代理：批量脚本分析", type: "info" },
   "subagent:guild_operator": { label: "子代理：公会看板", type: "info" },
   "subagent:bunko_operator": { label: "子代理：Bunko 云文档", type: "info" },
   "subagent:mcp_operator": { label: "子代理：外部工具", type: "info" },
@@ -301,10 +319,18 @@ const PURPOSE_META: Record<
   "report": { label: "公会周报", type: "success" },
 };
 
+export const PURPOSE_FILTER_OPTIONS = Object.entries(PURPOSE_META).map(
+  ([value, meta]) => ({ label: meta.label, value }),
+);
+
 export function purposeMeta(purpose: string): {
   label: string;
-  type: "default" | "info" | "success" | "warning" | "primary";
+  type: Exclude<TagType, "error">;
 } {
+  if (purpose === "subagent") {
+    return { label: "子代理", type: "info" };
+  }
+
   if (PURPOSE_META[purpose]) {
     return PURPOSE_META[purpose];
   }
@@ -319,31 +345,12 @@ export function purposeMeta(purpose: string): {
   return { label: purpose, type: "default" };
 }
 
-export const PURPOSE_FILTER_OPTIONS = [
-  { label: "主对话", value: "dialog" },
-  { label: "子代理（全部）", value: "subagent" },
-  { label: "子代理：聊天记录分析", value: "subagent:chat_analyst" },
-  { label: "子代理：批量脚本分析", value: "subagent:code_analyst" },
-  { label: "子代理：公会看板", value: "subagent:guild_operator" },
-  { label: "子代理：Bunko 云文档", value: "subagent:bunko_operator" },
-  { label: "子代理：外部工具", value: "subagent:mcp_operator" },
-  { label: "门控分流", value: "gate" },
-  { label: "记忆提炼", value: "memory_update" },
-  { label: "群风提炼", value: "style_distill" },
-  { label: "黑话提炼", value: "jargon_distill" },
-  { label: "成员印象", value: "impression_update" },
-  { label: "摘要压缩", value: "compaction" },
-  { label: "图像识别", value: "vision" },
-  { label: "语音转写", value: "audio" },
-  { label: "公会周报", value: "report" },
-];
-
 export function prettyMaybeJson(raw: string | null | undefined): string {
-  if (!raw) {
+  const trimmed = raw?.trim();
+
+  if (!trimmed) {
     return "";
   }
-
-  const trimmed = raw.trim();
 
   if (
     (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
@@ -352,29 +359,23 @@ export function prettyMaybeJson(raw: string | null | undefined): string {
     try {
       return JSON.stringify(JSON.parse(trimmed), null, 2);
     } catch {
-      return raw;
+      return raw!;
     }
   }
 
-  return raw;
+  return raw!;
 }
 
 export function formatToolArguments(call: LlmToolCallItem): string {
   if (call.name === "run_readonly_script") {
-    try {
-      const parsed = JSON.parse(call.arguments) as Record<string, unknown>;
+    const parsed = tryJsonObject(call.arguments);
 
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        !Array.isArray(parsed) &&
-        typeof parsed.code === "string" &&
-        Object.keys(parsed).length === 1
-      ) {
-        return parsed.code;
-      }
-    } catch {
-      // Fall through to generic JSON formatter.
+    if (
+      parsed &&
+      typeof parsed.code === "string" &&
+      Object.keys(parsed).length === 1
+    ) {
+      return parsed.code;
     }
   }
 

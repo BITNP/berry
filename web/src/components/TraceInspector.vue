@@ -14,27 +14,26 @@ import {
   Wrench,
 } from "@lucide/vue";
 import { NAlert, NButton, NImage, NTag, useMessage } from "naive-ui";
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 
 import { apiFetch } from "../api/client.ts";
-import type { AiTraceView, LlmCallRow, TraceOutcome } from "../utils/ai.ts";
+import type { AiTraceView, LlmCallRow, ParsedDialogUnit } from "../utils/ai.ts";
 import {
   formatDurationHuman,
   formatToolArguments,
+  gateActionMeta,
+  outcomeTagType,
   parseDialogUnits,
   parseGateDecisionsFromResponse,
-  parseSubagentOutput,
+  parseSubagentBrief,
   prettyMaybeJson,
   purposeMeta,
 } from "../utils/ai.ts";
-import { formatPercent, formatTime } from "../utils/format.ts";
+import { formatClock, formatPercent, formatTime } from "../utils/format.ts";
 import { routes } from "../utils/routes.ts";
 
-const emit = defineEmits<{
-  refresh: [];
-}>();
-
+const emit = defineEmits<{ refresh: [] }>();
 const props = defineProps<{
   trace: AiTraceView | null;
   hideJumpToChat?: boolean;
@@ -46,6 +45,82 @@ const message = useMessage();
 const rawOpenByStep = ref<Record<number, boolean>>({});
 const toolResultOpen = ref<Record<string, boolean>>({});
 const retryingJobId = ref<number | null>(null);
+
+interface RenderedStep {
+  step: LlmCallRow;
+  meta: ReturnType<typeof purposeMeta>;
+  visionEmpty: boolean;
+  dialogUnits: ParsedDialogUnit[] | null;
+  gateDecisions: ReturnType<typeof parseGateDecisionsFromResponse>;
+  subagentBrief: string | null;
+  plainResponse: string;
+  toolSummaries: string[];
+}
+
+function summarizeToolArgs(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return Object.entries(parsed as Record<string, unknown>)
+        .map(([k, v]) => {
+          const val =
+            typeof v === "string"
+              ? v.length > 60
+                ? `"${v.slice(0, 60)}…"`
+                : `"${v}"`
+              : JSON.stringify(v);
+
+          return `${k}: ${val}`;
+        })
+        .join(" · ");
+    }
+  } catch {
+    // Fall back to raw text.
+  }
+
+  return raw.slice(0, 120);
+}
+
+// Parse structured LLM output once per trace change (never inside template loops).
+const renderedSteps = computed<RenderedStep[]>(() =>
+  (props.trace?.steps ?? []).map((step) => {
+    const okText = step.status === "ok" ? step.responseText : null;
+    const dialogUnits =
+      step.purpose === "dialog" ? parseDialogUnits(okText) : null;
+    const gateDecisions =
+      step.purpose === "gate" ? parseGateDecisionsFromResponse(okText) : null;
+    const subagentBrief = step.purpose.startsWith("subagent")
+      ? parseSubagentBrief(okText)
+      : null;
+
+    return {
+      step,
+      meta: purposeMeta(step.purpose),
+      visionEmpty:
+        step.purpose === "vision" &&
+        step.status === "ok" &&
+        !(step.responseText ?? "").trim(),
+      dialogUnits,
+      gateDecisions,
+      subagentBrief,
+      plainResponse: okText
+        ? okText.replaceAll(/\*\*([^*]+)\*\*/g, "$1").trim()
+        : "",
+      toolSummaries: step.toolCalls.map((tc) =>
+        summarizeToolArgs(tc.arguments),
+      ),
+    };
+  }),
+);
+
+watch(
+  () => props.trace?.id,
+  () => {
+    rawOpenByStep.value = {};
+    toolResultOpen.value = {};
+  },
+);
 
 async function retryJob(jobId: number) {
   retryingJobId.value = jobId;
@@ -69,115 +144,6 @@ async function retryJob(jobId: number) {
   }
 }
 
-watch(
-  () => props.trace?.id,
-  () => {
-    rawOpenByStep.value = {};
-    toolResultOpen.value = {};
-  },
-);
-
-function toggleRaw(stepId: number) {
-  rawOpenByStep.value = {
-    ...rawOpenByStep.value,
-    [stepId]: !rawOpenByStep.value[stepId],
-  };
-}
-
-function toggleToolResult(key: string) {
-  toolResultOpen.value = {
-    ...toolResultOpen.value,
-    [key]: !toolResultOpen.value[key],
-  };
-}
-
-function outcomeTagType(
-  kind: TraceOutcome["kind"],
-): "success" | "info" | "warning" | "error" | "default" | "primary" {
-  switch (kind) {
-    case "reply": {
-      return "primary";
-    }
-
-    case "reaction":
-    case "vision": {
-      return "info";
-    }
-
-    case "memory": {
-      return "success";
-    }
-
-    case "error": {
-      return "error";
-    }
-
-    case "silent":
-    case "ignore": {
-      return "default";
-    }
-
-    default: {
-      return "default";
-    }
-  }
-}
-
-function gateActionTag(action: string): {
-  label: string;
-  type: "primary" | "success" | "default";
-} {
-  if (action === "reply") {
-    return { label: "回复", type: "primary" };
-  }
-
-  if (action === "memory") {
-    return { label: "记忆", type: "success" };
-  }
-
-  return { label: "忽略", type: "default" };
-}
-
-function formatClock(ms: number): string {
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-
-function summarizeToolArgs(raw: string): string {
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const pairs = Object.entries(parsed).map(([k, v]) => {
-        const val =
-          typeof v === "string"
-            ? v.length > 60
-              ? `"${v.slice(0, 60)}…"`
-              : `"${v}"`
-            : JSON.stringify(v);
-
-        return `${k}: ${val}`;
-      });
-
-      return pairs.join(" · ");
-    }
-  } catch {
-    // Fall back to raw text.
-  }
-
-  return raw.slice(0, 120);
-}
-
-function jumpToChat() {
-  if (!props.trace?.chatKey) {
-    return;
-  }
-
-  void router.push(routes.chat(props.trace.chatKey));
-}
-
 async function copyText(text: string | null | undefined, label: string) {
   if (!text) {
     return;
@@ -190,24 +156,18 @@ async function copyText(text: string | null | undefined, label: string) {
     message.error("复制失败");
   }
 }
-
-const isVisionEmpty = (step: LlmCallRow): boolean =>
-  step.purpose === "vision" &&
-  step.status === "ok" &&
-  !(step.responseText ?? "").trim();
 </script>
 
 <template>
   <div v-if="!trace" class="ti-empty">
     <Sparkles class="ti-empty-icon" :size="20" />
-    <span>选择左侧任意一条追踪记录，查看完整触发输入、AI 步骤和发出结果</span>
+    <span>选择左侧追踪记录查看触发输入、AI 步骤和发出结果</span>
   </div>
 
   <div v-else class="ti-root">
-    <!-- Top summary header -->
     <header class="ti-header">
-      <div class="ti-header-main">
-        <div class="ti-header-title-row">
+      <div class="ti-col-tight">
+        <div class="ti-row-wrap">
           <span class="ti-chat-name">{{ trace.chatTitle }}</span>
           <NTag
             :bordered="false"
@@ -225,19 +185,19 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
             缓存告警
           </NTag>
         </div>
-        <div class="ti-header-meta tabular">
+        <div class="ti-meta tabular">
           <span>{{ formatTime(trace.startedAt) }}</span>
-          <span class="ti-dot">·</span>
-          <span>{{ trace.steps.length }} 次模型调用</span>
-          <span class="ti-dot">·</span>
-          <span>总耗时 {{ formatDurationHuman(trace.totalDurationMs) }}</span>
+          <span>·</span>
+          <span>{{ trace.steps.length }} 次调用</span>
+          <span>·</span>
+          <span>{{ formatDurationHuman(trace.totalDurationMs) }}</span>
           <template v-if="trace.totalInputTokens > 0">
-            <span class="ti-dot">·</span>
+            <span>·</span>
             <span>
-              Tokens {{ trace.totalInputTokens.toLocaleString() }} /
-              {{ trace.totalOutputTokens.toLocaleString() }}
+              {{ trace.totalInputTokens.toLocaleString() }} /
+              {{ trace.totalOutputTokens.toLocaleString() }} tok
             </span>
-            <span v-if="trace.totalCachedTokens > 0" class="ti-cache-hit">
+            <span v-if="trace.totalCachedTokens > 0" class="ti-ok">
               (缓存
               {{
                 formatPercent(trace.totalCachedTokens, trace.totalInputTokens)
@@ -251,7 +211,7 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
         v-if="trace.chatKey && !hideJumpToChat"
         quaternary
         size="small"
-        @click="jumpToChat"
+        @click="router.push(routes.chat(trace.chatKey!))"
       >
         <template #icon>
           <ExternalLink :size="13" />
@@ -260,12 +220,11 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
       </NButton>
     </header>
 
-    <!-- Failed jobs / deliveries summary -->
     <section
       v-if="trace.failedJobs.length > 0 || trace.failedDeliveries.length > 0"
       class="ti-section"
     >
-      <div class="ti-section-label">异常记录</div>
+      <div class="ti-label">异常记录</div>
 
       <NAlert
         v-for="job in trace.failedJobs"
@@ -274,21 +233,19 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
         type="error"
       >
         <div class="ti-fail-row">
-          <div class="ti-fail-main">
-            <div class="ti-fail-head">
+          <div class="ti-col-tight">
+            <div class="ti-row-wrap sub-note">
               <NTag :bordered="false" size="tiny" type="error">
                 {{ job.label }}
               </NTag>
               <span class="mono ti-muted">任务 #{{ job.id }}</span>
-              <span class="tabular ti-muted">已尝试 {{ job.attempts }} 次</span>
+              <span class="tabular ti-muted">尝试 {{ job.attempts }} 次</span>
               <span class="tabular ti-muted">
                 {{ formatTime(job.updatedAt) }}
               </span>
             </div>
-            <div v-if="job.summary" class="ti-fail-summary">
-              {{ job.summary }}
-            </div>
-            <div class="ti-fail-error">{{ job.lastError }}</div>
+            <div v-if="job.summary" class="pre-wrap">{{ job.summary }}</div>
+            <div class="mono sub-note pre-wrap">{{ job.lastError }}</div>
           </div>
           <NButton
             :loading="retryingJobId === job.id"
@@ -311,26 +268,23 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
         :show-icon="false"
         type="error"
       >
-        <div class="ti-fail-main">
-          <div class="ti-fail-head">
+        <div class="ti-col-tight">
+          <div class="ti-row-wrap sub-note">
             <NTag :bordered="false" size="tiny" type="error">
               投递 · {{ del.label }}
             </NTag>
             <span class="mono ti-muted">投递 #{{ del.id }}</span>
-            <span class="tabular ti-muted">已尝试 {{ del.attempts }} 次</span>
+            <span class="tabular ti-muted">尝试 {{ del.attempts }} 次</span>
             <span class="tabular ti-muted">
               {{ formatTime(del.updatedAt) }}
             </span>
           </div>
-          <div v-if="del.summary" class="ti-fail-summary">
-            {{ del.summary }}
-          </div>
-          <div class="ti-fail-error">{{ del.error }}</div>
+          <div v-if="del.summary" class="pre-wrap">{{ del.summary }}</div>
+          <div class="mono sub-note pre-wrap">{{ del.error }}</div>
         </div>
       </NAlert>
     </section>
 
-    <!-- Causal overview: Trigger -> Outcome -->
     <section
       v-if="
         trace.quotedMessages.length > 0 ||
@@ -339,34 +293,34 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
       "
       class="ti-section"
     >
-      <div class="ti-section-label">触发输入</div>
+      <div class="ti-label">触发输入</div>
 
-      <!-- Quoted context if any -->
       <div
         v-for="q in trace.quotedMessages"
         :key="`q-${q.id}`"
-        class="ti-quote-box"
+        class="ti-quote"
       >
-        <span class="ti-quote-tag">引用</span>
-        <span class="ti-quote-sender">{{ q.senderName }}</span>
-        <span class="ti-quote-text">{{ q.text }}</span>
+        <strong>引用</strong>
+        <span>{{ q.senderName }}</span>
+        <span class="ti-ellipsis">{{ q.text }}</span>
       </div>
 
-      <!-- Triggering QQ message(s) -->
       <div
         v-for="msg in trace.triggerMessages"
         :key="`t-${msg.id}`"
-        class="ti-msg-block"
+        class="ti-card"
       >
         <div class="ti-msg-head">
-          <MessageSquare class="ti-msg-icon" :size="13" />
-          <span class="ti-msg-sender">{{ msg.senderName }}</span>
-          <span class="mono ti-msg-id">#{{ msg.id }}</span>
-          <span class="ti-msg-time tabular">{{ formatClock(msg.sentAt) }}</span>
+          <MessageSquare class="ti-muted" :size="13" />
+          <strong>{{ msg.senderName }}</strong>
+          <span class="mono ti-muted">#{{ msg.id }}</span>
+          <span class="ti-muted tabular ml-auto">
+            {{ formatClock(msg.sentAt) }}
+          </span>
         </div>
-        <div v-if="msg.text" class="ti-msg-body">{{ msg.text }}</div>
+        <div v-if="msg.text" class="ti-body pre-wrap">{{ msg.text }}</div>
 
-        <div v-if="msg.assets.length > 0" class="ti-assets">
+        <div v-if="msg.assets.length > 0" class="ti-col">
           <div
             v-for="asset in msg.assets"
             :key="asset.id"
@@ -374,17 +328,17 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
           >
             <NImage
               v-if="asset.kind === 'image' && asset.filePath"
-              class="ti-asset-thumb"
+              class="ti-thumb"
               height="64"
               object-fit="cover"
               :src="`/api/admin/assets/${asset.id}/raw`"
               width="64"
             />
-            <div v-else class="ti-asset-placeholder">
+            <div v-else class="ti-thumb-placeholder">
               <ImageIcon :size="16" />
             </div>
-            <div class="ti-asset-detail">
-              <div class="ti-asset-head">
+            <div class="ti-col-tight ti-flex-1">
+              <div class="ti-row-wrap">
                 <NTag
                   :bordered="false"
                   size="tiny"
@@ -406,10 +360,10 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
                 </NTag>
                 <span class="mono ti-muted">附件 #{{ asset.id }}</span>
               </div>
-              <div v-if="asset.error" class="ti-asset-error">
+              <div v-if="asset.error" class="sub-note ti-err">
                 {{ asset.error }}
               </div>
-              <div v-else-if="asset.transcript" class="ti-asset-transcript">
+              <div v-else-if="asset.transcript" class="sub-note pre-wrap">
                 {{ asset.transcript }}
               </div>
             </div>
@@ -417,168 +371,162 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
         </div>
       </div>
 
-      <!-- Schedule / Admin instruction when no QQ trigger message -->
       <div
         v-if="trace.triggerMessages.length === 0 && trace.instruction"
-        class="ti-msg-block"
+        class="ti-card"
       >
-        <div class="ti-msg-head">
-          <span class="ti-msg-sender">系统指令 / 定时触发</span>
-        </div>
-        <div class="ti-msg-body">{{ trace.instruction }}</div>
+        <div class="ti-msg-head"><strong>系统指令 / 定时触发</strong></div>
+        <div class="ti-body pre-wrap">{{ trace.instruction }}</div>
       </div>
 
-      <!-- Gate decisions summary -->
-      <div v-if="trace.gateDecisions.length > 0" class="ti-gate-strip">
-        <div v-for="g in trace.gateDecisions" :key="g.id" class="ti-gate-row">
+      <div v-if="trace.gateDecisions.length > 0" class="ti-col-tight">
+        <div
+          v-for="g in trace.gateDecisions"
+          :key="g.id"
+          class="ti-row-wrap sub-note"
+        >
           <NTag
             :bordered="false"
             size="tiny"
-            :type="gateActionTag(g.action).type"
+            :type="gateActionMeta(g.action)?.type ?? 'default'"
           >
-            分流：{{ gateActionTag(g.action).label }}
+            {{ gateActionMeta(g.action, "分流：")?.label ?? g.action }}
           </NTag>
           <span class="tabular ti-muted">
             {{ Math.round(g.confidence * 100) }}%
           </span>
-          <span class="ti-gate-reason">{{ g.reason }}</span>
+          <span class="muted">{{ g.reason }}</span>
         </div>
       </div>
 
-      <!-- Actual bot replies sent to QQ -->
-      <div v-if="trace.replyMessages.length > 0" class="ti-replies">
-        <div class="ti-section-label">发出回复</div>
+      <div v-if="trace.replyMessages.length > 0" class="ti-col-tight">
+        <div class="ti-label">发出回复</div>
         <div
           v-for="reply in trace.replyMessages"
           :key="`r-${reply.id}`"
-          class="ti-reply-block"
+          class="ti-card ti-reply"
         >
           <div class="ti-msg-head">
-            <span class="ti-reply-sender">树莓娘</span>
-            <span class="ti-msg-time tabular">
+            <strong class="ti-accent">树莓娘</strong>
+            <span class="ti-muted tabular ml-auto">
               {{ formatClock(reply.sentAt) }}
             </span>
           </div>
-          <div class="ti-msg-body">{{ reply.text }}</div>
+          <div class="ti-body pre-wrap">{{ reply.text }}</div>
         </div>
       </div>
     </section>
 
-    <!-- Step-by-step AI timeline -->
     <section class="ti-section">
-      <div class="ti-section-label">
-        AI 执行步骤（{{ trace.steps.length }}）
-      </div>
+      <div class="ti-label">AI 执行步骤（{{ renderedSteps.length }}）</div>
 
-      <div v-if="trace.steps.length === 0" class="ti-muted ti-no-steps">
-        本次消息未触发大模型调用（例如被规则直接拦截或附件下载阶段即失败）。
+      <div v-if="renderedSteps.length === 0" class="sub-note muted">
+        未触发大模型调用（规则直接拦截或附件下载阶段失败）。
       </div>
 
       <div v-else class="ti-timeline">
         <article
-          v-for="(step, idx) in trace.steps"
-          :key="step.id"
+          v-for="(item, idx) in renderedSteps"
+          :key="item.step.id"
           class="ti-step"
-          :class="{
-            'is-error': step.status === 'error' || isVisionEmpty(step),
-          }"
         >
-          <div class="ti-step-rail">
+          <div class="ti-rail">
             <span
-              class="ti-step-dot"
+              class="ti-dot"
               :class="
-                step.status === 'error' || isVisionEmpty(step)
-                  ? 'dot-error'
-                  : 'dot-ok'
+                item.step.status === 'error' || item.visionEmpty ? 'err' : 'ok'
               "
             />
-            <span v-if="idx < trace.steps.length - 1" class="ti-step-line" />
+            <span v-if="idx < renderedSteps.length - 1" class="ti-rail-line" />
           </div>
 
-          <div class="ti-step-content">
-            <div class="ti-step-head">
-              <NTag
-                :bordered="false"
-                size="small"
-                :type="purposeMeta(step.purpose).type"
-              >
-                {{ purposeMeta(step.purpose).label }}
+          <div class="ti-col ti-flex-1">
+            <div class="ti-row-wrap">
+              <NTag :bordered="false" size="small" :type="item.meta.type">
+                {{ item.meta.label }}
               </NTag>
-              <span class="mono ti-step-model">{{ step.model }}</span>
-              <span class="ti-step-metrics tabular">
-                <span>{{ formatDurationHuman(step.durationMs) }}</span>
-                <span class="ti-dot">·</span>
+              <span class="mono sub-note muted">{{ item.step.model }}</span>
+              <span class="ti-meta tabular ml-auto">
+                <span>{{ formatDurationHuman(item.step.durationMs) }}</span>
+                <span>·</span>
                 <span>
-                  {{ step.inputTokens.toLocaleString() }} /
-                  {{ step.outputTokens.toLocaleString() }} tok
+                  {{ item.step.inputTokens.toLocaleString() }} /
+                  {{ item.step.outputTokens.toLocaleString() }} tok
                 </span>
-                <span v-if="step.cachedInputTokens > 0" class="ti-cache-hit">
+                <span v-if="item.step.cachedInputTokens > 0" class="ti-ok">
                   缓存
-                  {{ formatPercent(step.cachedInputTokens, step.inputTokens) }}
+                  {{
+                    formatPercent(
+                      item.step.cachedInputTokens,
+                      item.step.inputTokens,
+                    )
+                  }}
                 </span>
-                <span class="ti-dot">·</span>
-                <span>{{ formatClock(step.createdAt) }}</span>
+                <span>·</span>
+                <span>{{ formatClock(item.step.createdAt) }}</span>
               </span>
             </div>
 
             <NAlert
-              v-if="step.error"
-              class="ti-step-alert"
+              v-if="item.step.error"
+              class="sub-note"
               :show-icon="false"
               type="error"
             >
-              {{ step.error }}
+              {{ item.step.error }}
             </NAlert>
             <NAlert
-              v-else-if="isVisionEmpty(step)"
-              class="ti-step-alert"
+              v-else-if="item.visionEmpty"
+              class="sub-note"
               :show-icon="false"
               type="warning"
             >
-              模型消耗了 {{ step.outputTokens }} 输出 Token
+              消耗 {{ item.step.outputTokens }} 输出 Token
               但正文为空（常见于思考模型被 max_tokens 截断）
             </NAlert>
             <NAlert
-              v-if="step.cacheWarning"
-              class="ti-step-alert"
+              v-if="item.step.cacheWarning"
+              class="sub-note"
               :show-icon="false"
               type="warning"
             >
-              {{ step.cacheWarning }}
+              {{ item.step.cacheWarning }}
             </NAlert>
 
-            <!-- Tool calls rendered cleanly -->
-            <div v-if="step.toolCalls.length > 0" class="ti-tools">
+            <div v-if="item.step.toolCalls.length > 0" class="ti-col-tight">
               <div
-                v-for="(tc, tIdx) in step.toolCalls"
-                :key="`${step.id}-${tc.name}-${tIdx}`"
-                class="ti-tool-item"
+                v-for="(tc, tIdx) in item.step.toolCalls"
+                :key="`${item.step.id}-${tc.name}-${tIdx}`"
+                class="ti-card"
               >
                 <div class="ti-tool-head">
                   <Wrench class="ti-muted" :size="12" />
                   <span class="mono ti-tool-name">{{ tc.name }}</span>
                   <CheckCircle2
                     v-if="tc.ok !== false"
-                    class="ti-icon-ok"
+                    class="ti-ok"
                     :size="13"
                   />
-                  <AlertCircle v-else class="ti-icon-err" :size="13" />
+                  <AlertCircle v-else class="ti-err" :size="13" />
                   <span
                     v-if="tc.durationMs !== undefined"
                     class="tabular ti-muted"
                   >
                     {{ formatDurationHuman(tc.durationMs) }}
                   </span>
-                  <span class="ti-tool-arg-summary mono">
-                    {{ summarizeToolArgs(tc.arguments) }}
+                  <span class="mono ti-muted ti-ellipsis ti-flex-1">
+                    {{ item.toolSummaries[tIdx] }}
                   </span>
                   <button
                     class="ti-inline-btn"
                     type="button"
-                    @click="toggleToolResult(`${step.id}-${tIdx}`)"
+                    @click="
+                      toolResultOpen[`${item.step.id}-${tIdx}`] =
+                        !toolResultOpen[`${item.step.id}-${tIdx}`]
+                    "
                   >
                     <ChevronDown
-                      v-if="toolResultOpen[`${step.id}-${tIdx}`]"
+                      v-if="toolResultOpen[`${item.step.id}-${tIdx}`]"
                       :size="13"
                     />
                     <ChevronRight v-else :size="13" />
@@ -587,8 +535,8 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
                 </div>
 
                 <div
-                  v-if="toolResultOpen[`${step.id}-${tIdx}`]"
-                  class="ti-tool-detail"
+                  v-if="toolResultOpen[`${item.step.id}-${tIdx}`]"
+                  class="ti-col-tight mt-xs"
                 >
                   <div class="ti-sublabel">参数</div>
                   <pre class="code-block">{{ formatToolArguments(tc) }}</pre>
@@ -602,170 +550,111 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
               </div>
             </div>
 
-            <!-- Structured parsed output (human-readable!) -->
-            <template v-if="step.responseText && step.status === 'ok'">
-              <!-- Dialog output units -->
-              <template
-                v-if="
-                  step.purpose === 'dialog' &&
-                  parseDialogUnits(step.responseText)
-                "
-              >
+            <template
+              v-if="item.step.responseText && item.step.status === 'ok'"
+            >
+              <template v-if="item.dialogUnits">
                 <div
-                  v-if="parseDialogUnits(step.responseText)!.length === 0"
-                  class="ti-parsed-muted"
+                  v-if="item.dialogUnits.length === 0"
+                  class="sub-note muted"
                 >
                   决定静默（不向 QQ 发言）
                 </div>
-                <div v-else class="ti-units">
+                <div v-else class="ti-col-tight">
                   <div
-                    v-for="(unit, uIdx) in parseDialogUnits(step.responseText)"
+                    v-for="(unit, uIdx) in item.dialogUnits"
                     :key="uIdx"
                     class="ti-unit-row"
                   >
-                    <NTag
-                      :bordered="false"
-                      size="tiny"
-                      :type="
-                        unit.kind === 'qq_reaction' ||
-                        unit.kind === 'qq_poke' ||
-                        unit.kind === 'qq_image'
-                          ? 'info'
-                          : 'primary'
-                      "
-                    >
-                      {{
-                        unit.kind === "qq_reply"
-                          ? "发送回复"
-                          : unit.kind === "qq_reaction"
-                            ? unit.remove
-                              ? "取消表情"
-                              : "贴表情"
-                            : unit.kind === "qq_poke"
-                              ? "戳一戳"
-                              : unit.kind === "qq_image"
-                                ? "发送表情包"
-                                : `合并转发 (${unit.itemCount ?? 0})`
-                      }}
+                    <NTag :bordered="false" size="tiny" :type="unit.tagType">
+                      {{ unit.label }}
                     </NTag>
-                    <span class="ti-unit-text">
-                      {{
-                        unit.kind === "qq_reaction"
-                          ? unit.emojiId
-                          : unit.kind === "qq_poke"
-                            ? unit.userRef
-                              ? `戳了戳 ${unit.userRef}`
-                              : "戳了戳对方"
-                            : unit.kind === "qq_image"
-                              ? unit.stickerId
-                                ? `表情包 #${unit.stickerId}`
-                                : "发送图片"
-                              : unit.text || unit.title
-                      }}
-                    </span>
+                    <span class="pre-wrap">{{ unit.summary }}</span>
                   </div>
                 </div>
               </template>
 
-              <!-- Gate decisions parsed -->
-              <template
-                v-else-if="
-                  step.purpose === 'gate' &&
-                  parseGateDecisionsFromResponse(step.responseText)
-                "
-              >
-                <div class="ti-units">
-                  <div
-                    v-for="(d, dIdx) in parseGateDecisionsFromResponse(
-                      step.responseText,
-                    )"
-                    :key="dIdx"
-                    class="ti-unit-row"
+              <div v-else-if="item.gateDecisions" class="ti-col-tight">
+                <div
+                  v-for="(d, dIdx) in item.gateDecisions"
+                  :key="dIdx"
+                  class="ti-unit-row"
+                >
+                  <NTag
+                    :bordered="false"
+                    size="tiny"
+                    :type="gateActionMeta(d.action)?.type ?? 'default'"
                   >
-                    <NTag
-                      :bordered="false"
-                      size="tiny"
-                      :type="gateActionTag(d.action).type"
-                    >
-                      {{ gateActionTag(d.action).label }}
-                    </NTag>
-                    <span v-if="d.messageId" class="mono ti-muted">
-                      #{{ d.messageId }}
-                    </span>
-                    <span
-                      v-if="d.confidence !== undefined"
-                      class="tabular ti-muted"
-                    >
-                      {{ Math.round(d.confidence * 100) }}%
-                    </span>
-                    <span class="ti-unit-text">{{ d.reason }}</span>
-                  </div>
+                    {{ gateActionMeta(d.action)?.label ?? d.action }}
+                  </NTag>
+                  <span v-if="d.messageId" class="mono ti-muted">
+                    #{{ d.messageId }}
+                  </span>
+                  <span
+                    v-if="d.confidence !== undefined"
+                    class="tabular ti-muted"
+                  >
+                    {{ Math.round(d.confidence * 100) }}%
+                  </span>
+                  <span class="pre-wrap">{{ d.reason }}</span>
                 </div>
-              </template>
+              </div>
 
-              <!-- Subagent brief parsed -->
-              <template
-                v-else-if="
-                  step.purpose.startsWith('subagent') &&
-                  parseSubagentOutput(step.responseText)
-                "
-              >
-                <div class="ti-readable-text">
-                  {{ parseSubagentOutput(step.responseText)!.brief }}
-                </div>
-              </template>
+              <div v-else-if="item.subagentBrief" class="ti-card pre-wrap">
+                {{ item.subagentBrief }}
+              </div>
 
-              <!-- Plain readable output (vision, etc.) -->
-              <div v-else class="ti-readable-text">
-                {{
-                  step.responseText.replaceAll(/\*\*([^*]+)\*\*/g, "$1").trim()
-                }}
+              <div v-else class="ti-card pre-wrap">
+                {{ item.plainResponse }}
               </div>
             </template>
 
-            <!-- Collapsible raw request / response -->
-            <div class="ti-step-footer">
+            <div class="ti-row-wrap">
               <button
                 class="ti-inline-btn"
                 type="button"
-                @click="toggleRaw(step.id)"
+                @click="
+                  rawOpenByStep[item.step.id] = !rawOpenByStep[item.step.id]
+                "
               >
                 <Code2 :size="12" />
                 {{
-                  rawOpenByStep[step.id] ? "收起原始报文" : "原始请求 / 响应"
+                  rawOpenByStep[item.step.id]
+                    ? "收起原始报文"
+                    : "原始请求 / 响应"
                 }}
               </button>
               <button
-                v-if="rawOpenByStep[step.id] && step.requestPreview"
+                v-if="rawOpenByStep[item.step.id] && item.step.requestPreview"
                 class="ti-inline-btn"
                 type="button"
-                @click="copyText(step.requestPreview, '原始请求')"
+                @click="copyText(item.step.requestPreview, '原始请求')"
               >
                 <Copy :size="12" />
                 复制请求
               </button>
               <button
-                v-if="rawOpenByStep[step.id] && step.responseText"
+                v-if="rawOpenByStep[item.step.id] && item.step.responseText"
                 class="ti-inline-btn"
                 type="button"
-                @click="copyText(step.responseText, '原始响应')"
+                @click="copyText(item.step.responseText, '原始响应')"
               >
                 <Copy :size="12" />
                 复制响应
               </button>
             </div>
 
-            <div v-if="rawOpenByStep[step.id]" class="ti-raw-box">
-              <div v-if="step.requestPreview">
+            <div v-if="rawOpenByStep[item.step.id]" class="ti-col">
+              <div v-if="item.step.requestPreview">
                 <div class="ti-sublabel">Request Preview</div>
-                <pre class="code-block ti-raw-pre">{{
-                  step.requestPreview
+                <pre class="code-block ti-raw">{{
+                  item.step.requestPreview
                 }}</pre>
               </div>
-              <div v-if="step.responseText">
+              <div v-if="item.step.responseText">
                 <div class="ti-sublabel">Raw Response</div>
-                <pre class="code-block ti-raw-pre">{{
-                  prettyMaybeJson(step.responseText)
+                <pre class="code-block ti-raw">{{
+                  prettyMaybeJson(item.step.responseText)
                 }}</pre>
               </div>
             </div>
@@ -786,7 +675,6 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   justify-content: center;
   gap: 8px;
   color: var(--berry-muted);
-  font-size: 13px;
   padding: 24px;
   text-align: center;
 }
@@ -795,10 +683,36 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   opacity: 0.45;
 }
 
-.ti-root {
+.ti-root,
+.ti-timeline {
   display: flex;
   flex-direction: column;
-  min-height: 0;
+}
+
+.ti-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ti-col-tight {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ti-flex-1 {
+  flex: 1;
+  min-width: 0;
+}
+
+.ti-row-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .ti-header {
@@ -810,45 +724,42 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   border-bottom: 1px solid var(--berry-border);
 }
 
-.ti-header-main {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.ti-header-title-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
 .ti-chat-name {
   font-size: 15px;
   font-weight: 600;
 }
 
-.ti-header-meta {
+.ti-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 11px;
   color: var(--berry-muted);
 }
 
-.ti-dot {
-  opacity: 0.5;
-}
-
-.ti-cache-hit {
-  color: #16a34a;
+.ti-ok {
+  color: var(--berry-success);
   font-weight: 500;
 }
 
-:global(:root[data-theme="dark"]) .ti-cache-hit {
-  color: #4ade80;
+.ti-err {
+  color: var(--berry-error);
+}
+
+.ti-accent {
+  color: var(--berry-accent);
+}
+
+.ti-muted {
+  font-size: 11px;
+  color: var(--berry-muted);
+}
+
+.ti-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ti-section {
@@ -859,6 +770,23 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   gap: 10px;
 }
 
+.ti-section:last-child {
+  border-bottom: none;
+}
+
+.ti-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--berry-muted);
+}
+
+.ti-sublabel {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--berry-muted);
+  margin-bottom: 4px;
+}
+
 .ti-fail-row {
   display: flex;
   align-items: flex-start;
@@ -866,44 +794,7 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   gap: 12px;
 }
 
-.ti-fail-main {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.ti-fail-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.ti-fail-summary {
-  font-size: 13px;
-  word-break: break-word;
-}
-
-.ti-fail-error {
-  font-size: 12px;
-  font-family: var(--berry-mono);
-  word-break: break-word;
-  white-space: pre-wrap;
-}
-
-.ti-section:last-child {
-  border-bottom: none;
-}
-
-.ti-section-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--berry-muted);
-}
-
-.ti-quote-box {
+.ti-quote {
   display: flex;
   align-items: baseline;
   gap: 6px;
@@ -915,90 +806,33 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   color: var(--berry-muted);
 }
 
-.ti-quote-tag {
-  flex-shrink: 0;
-  font-weight: 600;
-}
-
-.ti-quote-sender {
-  flex-shrink: 0;
-  font-weight: 500;
-  color: inherit;
-}
-
-.ti-quote-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ti-msg-block {
+.ti-card {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px;
+  padding: 8px 11px;
   border-radius: 6px;
   background: var(--berry-inset);
   border: 1px solid var(--berry-border);
+  line-height: 1.55;
 }
 
-.ti-reply-block {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  border-radius: 6px;
-  border: 1px solid rgba(225, 29, 72, 0.25);
-  background: rgba(225, 29, 72, 0.04);
+.ti-reply {
+  border-color: var(--berry-accent-border);
+  background: var(--berry-accent-soft);
 }
 
-.ti-msg-head {
+.ti-msg-head,
+.ti-tool-head {
   display: flex;
   align-items: center;
   gap: 6px;
   font-size: 12px;
+  min-width: 0;
 }
 
-.ti-msg-icon {
-  color: var(--berry-muted);
-}
-
-.ti-msg-sender {
-  font-weight: 600;
-}
-
-.ti-reply-sender {
-  font-weight: 600;
-  color: #e11d48;
-}
-
-:global(:root[data-theme="dark"]) .ti-reply-sender {
-  color: #fb7185;
-}
-
-.ti-msg-id,
-.ti-msg-time,
-.ti-muted {
-  font-size: 11px;
-  color: var(--berry-muted);
-}
-
-.ti-msg-time {
-  margin-left: auto;
-}
-
-.ti-msg-body {
+.ti-body {
   font-size: 13px;
-  line-height: 1.55;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.ti-assets {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 2px;
 }
 
 .ti-asset-item {
@@ -1011,13 +845,13 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   border: 1px solid var(--berry-border);
 }
 
-.ti-asset-thumb {
+.ti-thumb {
   border-radius: 4px;
   flex-shrink: 0;
   overflow: hidden;
 }
 
-.ti-asset-placeholder {
+.ti-thumb-placeholder {
   width: 44px;
   height: 44px;
   border-radius: 4px;
@@ -1027,71 +861,6 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   justify-content: center;
   color: var(--berry-muted);
   flex-shrink: 0;
-}
-
-.ti-asset-detail {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.ti-asset-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.ti-asset-error {
-  font-size: 12px;
-  color: #dc2626;
-}
-
-:global(:root[data-theme="dark"]) .ti-asset-error {
-  color: #f87171;
-}
-
-.ti-asset-transcript {
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.ti-gate-strip {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.ti-gate-row {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.ti-gate-reason {
-  color: var(--berry-muted);
-  line-height: 1.45;
-}
-
-.ti-replies {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.ti-no-steps {
-  font-size: 12px;
-  padding: 4px 0;
-}
-
-.ti-timeline {
-  display: flex;
-  flex-direction: column;
 }
 
 .ti-step {
@@ -1104,7 +873,7 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   padding-bottom: 0;
 }
 
-.ti-step-rail {
+.ti-rail {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1113,85 +882,25 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   padding-top: 6px;
 }
 
-.ti-step-dot {
+.ti-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  flex-shrink: 0;
 }
 
-.dot-ok {
-  background: #16a34a;
+.ti-dot.ok {
+  background: var(--berry-success);
 }
 
-:global(:root[data-theme="dark"]) .dot-ok {
-  background: #22c55e;
+.ti-dot.err {
+  background: var(--berry-error);
 }
 
-.dot-error {
-  background: #ef4444;
-}
-
-.ti-step-line {
+.ti-rail-line {
   width: 1px;
   flex: 1;
   margin-top: 4px;
   background: var(--berry-border);
-}
-
-.ti-step-content {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.ti-step-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.ti-step-model {
-  font-size: 12px;
-  color: var(--berry-muted);
-}
-
-.ti-step-metrics {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--berry-muted);
-}
-
-.ti-step-alert {
-  font-size: 12px;
-}
-
-.ti-tools {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.ti-tool-item {
-  border: 1px solid var(--berry-border);
-  border-radius: 6px;
-  background: var(--berry-inset);
-  padding: 6px 10px;
-}
-
-.ti-tool-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  min-width: 0;
 }
 
 .ti-tool-name {
@@ -1199,72 +908,11 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   flex-shrink: 0;
 }
 
-.ti-icon-ok {
-  color: #16a34a;
-  flex-shrink: 0;
-}
-
-.ti-icon-err {
-  color: #ef4444;
-  flex-shrink: 0;
-}
-
-.ti-tool-arg-summary {
-  flex: 1;
-  min-width: 0;
-  font-size: 11px;
-  color: var(--berry-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ti-tool-detail {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.ti-units {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
 .ti-unit-row {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  font-size: 13px;
   line-height: 1.5;
-}
-
-.ti-unit-text {
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.ti-parsed-muted {
-  font-size: 12px;
-  color: var(--berry-muted);
-}
-
-.ti-readable-text {
-  font-size: 13px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: var(--berry-inset);
-  border: 1px solid var(--berry-border);
-}
-
-.ti-step-footer {
-  display: flex;
-  align-items: center;
-  gap: 10px;
 }
 
 .ti-inline-btn {
@@ -1279,9 +927,6 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   font-size: 11px;
   cursor: pointer;
   flex-shrink: 0;
-  transition:
-    background-color 0.15s ease,
-    color 0.15s ease;
 }
 
 .ti-inline-btn:hover {
@@ -1289,20 +934,7 @@ const isVisionEmpty = (step: LlmCallRow): boolean =>
   color: inherit;
 }
 
-.ti-raw-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.ti-sublabel {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--berry-muted);
-  margin-bottom: 4px;
-}
-
-.ti-raw-pre {
+.ti-raw {
   max-height: 300px;
   overflow: auto;
   font-size: 11px;

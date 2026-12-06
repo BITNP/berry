@@ -34,6 +34,14 @@ export function createHttpApp(berry: BerryApp, webDistDir: string) {
     },
   });
 
+  // Single auth + CSRF guard for all /api/admin/* endpoints.
+  app.use(
+    "/api/admin",
+    defineEventHandler(async (event) => {
+      event.context.session = await berry.auth.requireAdmin(event);
+    }),
+  );
+
   const router = createRouter();
 
   registerAuthRoutes(router, berry);
@@ -53,8 +61,10 @@ export function createHttpApp(berry: BerryApp, webDistDir: string) {
     }),
   );
 
-  // Static SPA serving from dist/web.
+  // Static SPA serving from dist/web with cached index.html.
   const resolvedDist = resolve(webDistDir);
+  const indexPath = join(resolvedDist, "index.html");
+  let cachedIndex: { html: string; mtimeMs: number } | null = null;
 
   app.use(
     defineEventHandler(async (event) => {
@@ -107,12 +117,19 @@ export function createHttpApp(berry: BerryApp, webDistDir: string) {
       }
 
       try {
-        const html = await readFile(join(resolvedDist, "index.html"), "utf8");
+        const info = await stat(indexPath);
+
+        if (cachedIndex?.mtimeMs !== info.mtimeMs) {
+          cachedIndex = {
+            html: await readFile(indexPath, "utf8"),
+            mtimeMs: info.mtimeMs,
+          };
+        }
 
         setHeader(event, "Content-Type", "text/html; charset=utf-8");
         setHeader(event, "Cache-Control", "no-store");
 
-        return html;
+        return cachedIndex.html;
       } catch {
         setHeader(event, "Content-Type", "text/plain; charset=utf-8");
 

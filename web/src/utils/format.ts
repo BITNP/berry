@@ -12,6 +12,16 @@ export interface ScheduleSpecView {
   day?: number;
 }
 
+export const WEEKDAY_OPTIONS = [
+  { label: "周一", value: "mon" },
+  { label: "周二", value: "tue" },
+  { label: "周三", value: "wed" },
+  { label: "周四", value: "thu" },
+  { label: "周五", value: "fri" },
+  { label: "周六", value: "sat" },
+  { label: "周日", value: "sun" },
+];
+
 const WEEKDAY_LABEL: Record<string, string> = {
   mon: "周一",
   monday: "周一",
@@ -29,29 +39,34 @@ const WEEKDAY_LABEL: Record<string, string> = {
   sunday: "周日",
 };
 
-export function formatTime(ms: number | null | undefined): string {
-  if (!ms) {
-    return "—";
-  }
+const TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
 
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(new Date(ms));
+export const formatTime = (ms: number | null | undefined): string =>
+  ms ? TIME_FORMATTER.format(new Date(ms)) : "—";
+
+export function formatClock(ms: number, withMs = false): string {
+  const d = new Date(ms);
+  const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+  const base = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+
+  return withMs ? `${base}.${pad(d.getMilliseconds(), 3)}` : base;
 }
 
-export function formatPercent(numerator: number, denominator: number): string {
-  if (denominator <= 0) {
-    return "0.0%";
-  }
-
-  return `${((numerator / denominator) * 100).toFixed(1)}%`;
-}
+export const formatPercent = (
+  numerator: number,
+  denominator: number,
+): string =>
+  denominator <= 0
+    ? "0.0%"
+    : `${((numerator / denominator) * 100).toFixed(1)}%`;
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) {
@@ -72,23 +87,12 @@ export function formatScheduleLabel(spec: ScheduleSpecView): string {
     }
 
     case "interval": {
-      const parts: string[] = [];
-
-      if (spec.everyDays) {
-        parts.push(`${spec.everyDays} 天`);
-      }
-
-      if (spec.everyHours) {
-        parts.push(`${spec.everyHours} 小时`);
-      }
-
-      if (spec.everyMinutes) {
-        parts.push(`${spec.everyMinutes} 分钟`);
-      }
-
-      if (spec.everySeconds) {
-        parts.push(`${spec.everySeconds} 秒`);
-      }
+      const parts = [
+        spec.everyDays && `${spec.everyDays} 天`,
+        spec.everyHours && `${spec.everyHours} 小时`,
+        spec.everyMinutes && `${spec.everyMinutes} 分钟`,
+        spec.everySeconds && `${spec.everySeconds} 秒`,
+      ].filter(Boolean);
 
       return `每隔 ${parts.join(" ") || "1 分钟"}`;
     }

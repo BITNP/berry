@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, Plus, RefreshCw, Sparkles, Trash2 } from "@lucide/vue";
+import { Check, Plus, RefreshCw, Sparkles } from "@lucide/vue";
 import type { DataTableColumns } from "naive-ui";
 import {
   NButton,
@@ -10,19 +10,23 @@ import {
   NFormItem,
   NInput,
   NModal,
-  NPopconfirm,
   NSelect,
   NSpace,
   NTag,
   NText,
   useMessage,
 } from "naive-ui";
-import { computed, h, onMounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
+import { h, onMounted, ref, watch } from "vue";
 
 import { apiFetch } from "../api/client.ts";
 import { useChatOptions } from "../composables/useChatOptions.ts";
+import { useQuerySync } from "../composables/useUrlQuery.ts";
 import { formatTime } from "../utils/format.ts";
+import {
+  renderDeleteButton,
+  renderEditButton,
+  renderRowActions,
+} from "../utils/table.ts";
 
 type JargonStatus = "approved" | "pending";
 
@@ -32,18 +36,15 @@ interface JargonRow {
   aliases: string[];
   meaning: string;
   status: JargonStatus;
-  source: "manual" | "auto";
-  createdAt: number;
   updatedAt: number;
 }
 
-const route = useRoute();
-const router = useRouter();
-const message = useMessage();
-const { chats } = useChatOptions();
-
 const parseStatus = (raw: unknown): JargonStatus | null =>
   raw === "approved" || raw === "pending" ? raw : null;
+
+const { route, replaceQuery } = useQuerySync();
+const message = useMessage();
+const { groupOptions } = useChatOptions();
 
 const loading = ref(false);
 const saving = ref(false);
@@ -55,42 +56,6 @@ const filterSearch = ref(
 );
 const distillChatKey = ref<string | null>(null);
 
-const groupOptions = computed(() =>
-  chats.value
-    .filter((c) => c.kind === "group")
-    .map((c) => ({
-      label: c.title ? `${c.title} (${c.chatKey})` : c.chatKey,
-      value: c.chatKey,
-    })),
-);
-
-async function loadJargon() {
-  loading.value = true;
-
-  try {
-    const params = new URLSearchParams();
-
-    if (filterStatus.value) {
-      params.set("status", filterStatus.value);
-    }
-
-    if (filterSearch.value.trim()) {
-      params.set("search", filterSearch.value.trim());
-    }
-
-    const qs = params.toString();
-    const res = await apiFetch<{ items: JargonRow[] }>(
-      `/api/admin/jargon${qs ? `?${qs}` : ""}`,
-    );
-
-    items.value = res.items;
-  } catch (err) {
-    message.error(err instanceof Error ? err.message : "加载黑话词典失败");
-  } finally {
-    loading.value = false;
-  }
-}
-
 const modalOpen = ref(false);
 const editingId = ref<number | null>(null);
 const form = ref({
@@ -100,14 +65,37 @@ const form = ref({
   status: "approved",
 });
 
+async function loadJargon() {
+  loading.value = true;
+
+  try {
+    const qs = new URLSearchParams();
+
+    if (filterStatus.value) {
+      qs.set("status", filterStatus.value);
+    }
+
+    if (filterSearch.value.trim()) {
+      qs.set("search", filterSearch.value.trim());
+    }
+
+    const q = qs.toString();
+
+    items.value = (
+      await apiFetch<{ items: JargonRow[] }>(
+        `/api/admin/jargon${q ? `?${q}` : ""}`,
+      )
+    ).items;
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "加载黑话词典失败");
+  } finally {
+    loading.value = false;
+  }
+}
+
 function openCreate() {
   editingId.value = null;
-  form.value = {
-    term: "",
-    aliases: [],
-    meaning: "",
-    status: "approved",
-  };
+  form.value = { term: "", aliases: [], meaning: "", status: "approved" };
   modalOpen.value = true;
 }
 
@@ -132,18 +120,15 @@ async function handleSave() {
   saving.value = true;
 
   try {
-    if (editingId.value === null) {
-      await apiFetch("/api/admin/jargon", {
-        method: "POST",
+    await apiFetch(
+      editingId.value === null
+        ? "/api/admin/jargon"
+        : `/api/admin/jargon/${editingId.value}`,
+      {
+        method: editingId.value === null ? "POST" : "PATCH",
         body: JSON.stringify(form.value),
-      });
-    } else {
-      await apiFetch(`/api/admin/jargon/${editingId.value}`, {
-        method: "PATCH",
-        body: JSON.stringify(form.value),
-      });
-    }
-
+      },
+    );
     modalOpen.value = false;
     message.success("黑话词条已保存");
     await loadJargon();
@@ -189,14 +174,10 @@ async function handleDistill() {
   distilling.value = true;
 
   try {
-    const res = await apiFetch<{
-      ok: boolean;
-      inserted: number;
-      totalExtracted: number;
-    }>("/api/admin/jargon/distill", {
-      method: "POST",
-      body: JSON.stringify({ chatKey: target }),
-    });
+    const res = await apiFetch<{ inserted: number; totalExtracted: number }>(
+      "/api/admin/jargon/distill",
+      { method: "POST", body: JSON.stringify({ chatKey: target }) },
+    );
 
     message.success(
       `提炼完成：识别 ${res.totalExtracted} 条，新增 ${res.inserted} 条`,
@@ -223,12 +204,7 @@ const columns: DataTableColumns<JargonRow> = [
     ellipsis: { tooltip: true },
     render: (row) => (row.aliases.length > 0 ? row.aliases.join("、") : "—"),
   },
-  {
-    title: "释义",
-    key: "meaning",
-    minWidth: 260,
-    ellipsis: { tooltip: true },
-  },
+  { title: "释义", key: "meaning", minWidth: 260, ellipsis: { tooltip: true } },
   {
     title: "状态",
     key: "status",
@@ -255,7 +231,7 @@ const columns: DataTableColumns<JargonRow> = [
     key: "actions",
     width: 150,
     render: (row) =>
-      h(NSpace, { size: 4, wrap: false }, () => [
+      renderRowActions([
         ...(row.status === "pending"
           ? [
               h(
@@ -268,68 +244,22 @@ const columns: DataTableColumns<JargonRow> = [
                     void handleApprove(row);
                   },
                 },
-                {
-                  icon: () => h(Check, { size: 12 }),
-                  default: () => "通过",
-                },
+                { icon: () => h(Check, { size: 12 }), default: () => "通过" },
               ),
             ]
           : []),
-        h(
-          NButton,
-          { size: "tiny", secondary: true, onClick: () => openEdit(row) },
-          { default: () => "编辑" },
-        ),
-        h(
-          NPopconfirm,
-          {
-            onPositiveClick: () => {
-              void handleDelete(row);
-            },
-          },
-          {
-            trigger: () =>
-              h(
-                NButton,
-                {
-                  "size": "tiny",
-                  "quaternary": true,
-                  "type": "error",
-                  "aria-label": "删除",
-                },
-                { icon: () => h(Trash2, { size: 13 }) },
-              ),
-            default: () => "确定删除这条黑话？",
-          },
-        ),
+        renderEditButton(() => openEdit(row), true),
+        renderDeleteButton("确定删除这条黑话？", () => handleDelete(row)),
       ]),
   },
 ];
 
-function syncQuery() {
-  const nextQuery: Record<string, string> = {};
-
-  if (filterStatus.value) {
-    nextQuery.status = filterStatus.value;
-  }
-
-  if (filterSearch.value.trim()) {
-    nextQuery.q = filterSearch.value.trim();
-  }
-
-  void router.replace({ query: nextQuery });
-}
-
-function handleSearch() {
-  syncQuery();
+function syncAndLoad() {
+  replaceQuery({ status: filterStatus.value, q: filterSearch.value });
   void loadJargon();
 }
 
-watch(filterStatus, () => {
-  syncQuery();
-  void loadJargon();
-});
-
+watch(filterStatus, syncAndLoad);
 watch(
   () => route.query,
   (q) => {
@@ -372,7 +302,7 @@ onMounted(() => {
     <div class="filter-bar">
       <NSelect
         v-model:value="filterStatus"
-        class="w-120"
+        class="w-sm"
         clearable
         :options="[
           { label: '已启用', value: 'approved' },
@@ -383,14 +313,14 @@ onMounted(() => {
       />
       <NInput
         v-model:value="filterSearch"
-        class="w-190"
+        class="w-md"
         clearable
         placeholder="搜词条/别名/释义"
         size="small"
-        @clear="handleSearch"
-        @keyup.enter="handleSearch"
+        @clear="syncAndLoad"
+        @keyup.enter="syncAndLoad"
       />
-      <NButton :loading size="small" @click="handleSearch">
+      <NButton :loading size="small" @click="syncAndLoad">
         <template #icon>
           <RefreshCw :size="14" />
         </template>
@@ -398,7 +328,7 @@ onMounted(() => {
       </NButton>
       <NSelect
         v-model:value="distillChatKey"
-        class="w-200"
+        class="w-md"
         clearable
         filterable
         :options="groupOptions"
@@ -443,14 +373,13 @@ onMounted(() => {
             placeholder="例如：群呆唯、炼丹、小登"
           />
         </NFormItem>
-        <NFormItem label="别名 / 触发词（可选）">
+        <NFormItem label="别名 / 触发词">
           <NDynamicTags v-model:value="form.aliases" />
         </NFormItem>
         <NFormItem label="释义">
           <NInput
             v-model:value="form.meaning"
             maxlength="240"
-            placeholder="一句说清在群里的具体含义"
             :rows="3"
             show-count
             type="textarea"
@@ -460,8 +389,8 @@ onMounted(() => {
           <NSelect
             v-model:value="form.status"
             :options="[
-              { label: '已启用（命中即注入）', value: 'approved' },
-              { label: '待审核（暂不注入）', value: 'pending' },
+              { label: '已启用', value: 'approved' },
+              { label: '待审核', value: 'pending' },
             ]"
           />
         </NFormItem>

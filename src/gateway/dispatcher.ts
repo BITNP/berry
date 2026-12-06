@@ -1,12 +1,13 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 
-import type { $Fetch, FetchResponse } from "ofetch";
+import type { FetchResponse } from "ofetch";
 
-import { buildSignedStickerUrl } from "../media/sticker-url.ts";
+import { buildSignedStickerUrl } from "../media/stickers.ts";
 import type { Store } from "../store/index.ts";
 import type {
   ChatKey,
+  ChatKind,
   DeliveryRecord,
   OneBotSegment,
   OutputUnit,
@@ -14,7 +15,8 @@ import type {
 import { parseChatKey } from "../utils/chat-key.ts";
 import { Logger } from "../utils/logger.ts";
 import { errorMessage } from "../utils/time.ts";
-import type { GatewayDirectory, GatewayTransport } from "./directory.ts";
+import type { MessageGatewayClient } from "./client.ts";
+import { assertOneBotOk, defaultChatOptions } from "./client.ts";
 import { qfaceName, resolveReactionEmojiId } from "./qface.ts";
 
 interface GatewayStatusResponse {
@@ -23,11 +25,7 @@ interface GatewayStatusResponse {
   attempts?: number;
   error?: string;
   reason?: string;
-  retry_in_ms?: number;
-  receipt?: {
-    message_id: string;
-    sent_at?: string;
-  };
+  receipt?: { message_id: string; sent_at?: string };
 }
 
 interface SentMessageContext {
@@ -44,11 +42,8 @@ const DEFAULT_MAX_TRACK_MS = 10 * 60 * 1000;
 const MAX_INLINE_IMAGE_BYTES = 512 * 1024;
 
 export class GatewayDispatcher {
-  #transport: GatewayTransport;
-  #directory: GatewayDirectory;
+  #gateway: MessageGatewayClient;
   #store: Store;
-  #api: $Fetch;
-  #account: string;
   #publicUrl?: string;
   #mediaSignSecret?: string;
   #logger = new Logger("gateway");
@@ -57,22 +52,18 @@ export class GatewayDispatcher {
   #pollDelaysMs: number[];
   #maxTrackMs: number;
 
-  constructor(options: {
-    transport: GatewayTransport;
-    directory: GatewayDirectory;
-    store: Store;
-    api: $Fetch;
-    account: string;
-    publicUrl?: string;
-    mediaSignSecret?: string;
-    pollDelaysMs?: number[];
-    maxTrackMs?: number;
-  }) {
-    this.#transport = options.transport;
-    this.#directory = options.directory;
-    this.#store = options.store;
-    this.#api = options.api;
-    this.#account = options.account;
+  constructor(
+    gateway: MessageGatewayClient,
+    store: Store,
+    options: {
+      publicUrl?: string;
+      mediaSignSecret?: string;
+      pollDelaysMs?: number[];
+      maxTrackMs?: number;
+    },
+  ) {
+    this.#gateway = gateway;
+    this.#store = store;
     this.#publicUrl = options.publicUrl;
     this.#mediaSignSecret = options.mediaSignSecret;
     this.#pollDelaysMs = options.pollDelaysMs?.length
@@ -90,11 +81,11 @@ export class GatewayDispatcher {
     const { kind, chatId } = parseChatKey(chatKey);
 
     try {
-      if (kind === "group" && !this.#transport.isGroupAllowed(chatId)) {
+      if (kind === "group" && !this.#gateway.isGroupAllowed(chatId)) {
         throw new Error(`群聊 ${chatId} 不在允许群聊白名单内，已拦截发送`);
       }
 
-      if (!this.#transport.configured) {
+      if (!this.#gateway.configured) {
         throw new Error("message-gateway 未配置，无法投递消息");
       }
 
@@ -103,38 +94,31 @@ export class GatewayDispatcher {
           throw new Error("QQ 表情回应仅支持群聊消息，已拦截私聊贴表情");
         }
 
-        const resolvedEmojiId = resolveReactionEmojiId(unit.emojiId);
-
-        await this.#transport.callAction("set_msg_emoji_like", {
+        const emojiId = resolveReactionEmojiId(unit.emojiId);
+        const { body } = await this.#gateway.callAction("set_msg_emoji_like", {
           message_id: Number.isFinite(Number(unit.messageId))
             ? Number(unit.messageId)
             : unit.messageId,
-          emoji_id: resolvedEmojiId,
+          emoji_id: emojiId,
           set: !unit.remove,
         });
 
+        assertOneBotOk("set_msg_emoji_like", body);
         await this.#store.reactions.apply({
           chatKey,
           onebotMessageId: unit.messageId,
-          emojiId: resolvedEmojiId,
-          emojiName: qfaceName(resolvedEmojiId),
+          emojiId,
+          emojiName: qfaceName(emojiId),
           userId: botQQ || "bot",
           set: !unit.remove,
         });
 
-        const updated = await this.#store.deliveries.updateStatus(delivery.id, {
-          status: "sent",
-          onebotMessageId: unit.messageId,
-        });
-
-        await this.#store.conversations.pushOutputResult({
-          module: "qq_gateway",
-          status: "ok",
-          detail: unit.remove ? "qq_reaction removed" : "qq_reaction sent",
-          createdAt: Date.now(),
-        });
-
-        return updated ?? delivery;
+        return (
+          (await this.#store.deliveries.updateStatus(delivery.id, {
+            status: "sent",
+            onebotMessageId: unit.messageId,
+          })) ?? delivery
+        );
       }
 
       if (unit.kind === "qq_poke") {
@@ -144,24 +128,19 @@ export class GatewayDispatcher {
           throw new Error(`无效的戳一戳目标用户: ${unit.userId}`);
         }
 
-        await this.#transport.callAction("send_poke", {
+        const { body } = await this.#gateway.callAction("send_poke", {
           user_id: targetUserId,
           ...(kind === "group" ? { group_id: Number(chatId) } : {}),
         });
 
-        const updated = await this.#store.deliveries.updateStatus(delivery.id, {
-          status: "sent",
-          onebotMessageId: `poke-${delivery.id}`,
-        });
+        assertOneBotOk("send_poke", body);
 
-        await this.#store.conversations.pushOutputResult({
-          module: "qq_gateway",
-          status: "ok",
-          detail: "qq_poke sent",
-          createdAt: Date.now(),
-        });
-
-        return updated ?? delivery;
+        return (
+          (await this.#store.deliveries.updateStatus(delivery.id, {
+            status: "sent",
+            onebotMessageId: `poke-${delivery.id}`,
+          })) ?? delivery
+        );
       }
 
       if (unit.kind === "qq_forward") {
@@ -176,135 +155,37 @@ export class GatewayDispatcher {
       }
 
       if (unit.kind === "qq_image") {
-        const { stickerId, quoteMessageId, summary } = unit;
-        const isSticker = unit.isSticker ?? stickerId !== undefined;
-        const bytes = await readFile(unit.filePath);
-        const signedUrl =
-          stickerId === undefined
-            ? null
-            : buildSignedStickerUrl({
-                publicUrl: this.#publicUrl,
-                secret: this.#mediaSignSecret,
-                stickerId,
-              });
-        const action =
-          kind === "group" ? "send_group_msg_async" : "send_private_msg_async";
-
-        function buildParams(fileRef: string) {
-          const segments: OneBotSegment[] = [
-            ...(quoteMessageId
-              ? [{ type: "reply", data: { id: quoteMessageId } }]
-              : []),
-            {
-              type: "image",
-              data: {
-                file: fileRef,
-                sub_type: isSticker ? 1 : 0,
-                ...(summary ? { summary: `[${summary}]` } : {}),
-              },
-            },
-          ];
-
-          return kind === "group"
-            ? { group_id: Number(chatId), message: segments }
-            : { user_id: Number(chatId), message: segments };
-        }
-
-        const fallbackLabel = isSticker ? "表情包" : "图片";
-        const sentCtx: SentMessageContext = {
+        return await this.#dispatchImage(
           delivery,
           chatKey,
-          text: summary
-            ? `[${fallbackLabel}: ${summary}]`
-            : `[${fallbackLabel}]`,
-          segments: [
-            {
-              type: "image",
-              data: {
-                ...(isSticker ? { sub_type: 1 } : {}),
-                summary: summary ?? fallbackLabel,
-              },
-            },
-          ],
-          replyToMessageId: quoteMessageId ?? null,
+          kind,
+          chatId,
+          unit,
           botQQ,
-        };
-
-        let sent: DeliveryRecord;
-
-        if (bytes.length > MAX_INLINE_IMAGE_BYTES && signedUrl) {
-          sent = await this.#sendAsyncMessage(
-            action,
-            buildParams(signedUrl),
-            sentCtx,
-          );
-        } else {
-          try {
-            sent = await this.#sendAsyncMessage(
-              action,
-              buildParams(`base64://${bytes.toString("base64")}`),
-              sentCtx,
-            );
-          } catch (error) {
-            if (signedUrl && /\(HTTP 413\)/.test(errorMessage(error))) {
-              this.#logger.warn(
-                "Inline base64 sticker hit HTTP 413; retrying with signed media URL",
-                {
-                  deliveryId: delivery.id,
-                  stickerId,
-                  bytes: bytes.length,
-                },
-              );
-              sent = await this.#sendAsyncMessage(
-                action,
-                buildParams(signedUrl),
-                sentCtx,
-              );
-            } else {
-              throw error;
-            }
-          }
-        }
-
-        if (stickerId !== undefined) {
-          await this.#store.stickers.recordUsage(stickerId).catch(() => {});
-        }
-
-        return sent;
+        );
       }
 
       const bodySegments: OneBotSegment[] =
         unit.segments && unit.segments.length > 0
           ? unit.segments
           : [{ type: "text", data: { text: unit.text } }];
+      const replySeg: OneBotSegment[] = unit.quoteMessageId
+        ? [{ type: "reply", data: { id: unit.quoteMessageId } }]
+        : [];
       const wireSegments: OneBotSegment[] = [
-        ...(unit.quoteMessageId
-          ? [{ type: "reply", data: { id: unit.quoteMessageId } }]
-          : []),
+        ...replySeg,
         ...bodySegments.map((seg) =>
           seg.type === "at"
             ? { type: "at", data: { qq: String(seg.data.qq ?? "") } }
             : seg,
         ),
       ];
-      const storedSegments: OneBotSegment[] = [
-        ...(unit.quoteMessageId
-          ? [{ type: "reply", data: { id: unit.quoteMessageId } }]
-          : []),
-        ...bodySegments,
-      ];
-      const action =
-        kind === "group" ? "send_group_msg_async" : "send_private_msg_async";
-      const params =
-        kind === "group"
-          ? { group_id: Number(chatId), message: wireSegments }
-          : { user_id: Number(chatId), message: wireSegments };
 
-      return await this.#sendAsyncMessage(action, params, {
+      return await this.#sendSegments(kind, chatId, wireSegments, {
         delivery,
         chatKey,
         text: unit.text,
-        segments: storedSegments,
+        segments: [...replySeg, ...bodySegments],
         replyToMessageId: unit.quoteMessageId ?? null,
         botQQ,
       });
@@ -315,12 +196,6 @@ export class GatewayDispatcher {
         error: detail,
       });
 
-      await this.#store.conversations.pushOutputResult({
-        module: "qq_gateway",
-        status: "error",
-        detail: `[${chatKey}] ${detail}`,
-        createdAt: Date.now(),
-      });
       this.#logger.warn("Delivery failed", {
         deliveryId: delivery.id,
         chatKey,
@@ -340,25 +215,183 @@ export class GatewayDispatcher {
     await this.waitForPendingTracks();
   }
 
-  async #sendAsyncMessage(
-    action: "send_group_msg_async" | "send_private_msg_async",
-    params: Record<string, unknown>,
+  async #dispatchImage(
+    delivery: DeliveryRecord,
+    chatKey: ChatKey,
+    kind: ChatKind,
+    chatId: string,
+    unit: Extract<OutputUnit, { kind: "qq_image" }>,
+    botQQ: string,
+  ): Promise<DeliveryRecord> {
+    const { stickerId, quoteMessageId, summary } = unit;
+    const isSticker = unit.isSticker ?? stickerId !== undefined;
+    const signedUrl =
+      stickerId === undefined
+        ? null
+        : buildSignedStickerUrl({
+            publicUrl: this.#publicUrl,
+            secret: this.#mediaSignSecret,
+            stickerId,
+          });
+    const buildSegments = (fileRef: string): OneBotSegment[] => [
+      ...(quoteMessageId
+        ? [{ type: "reply", data: { id: quoteMessageId } }]
+        : []),
+      {
+        type: "image",
+        data: {
+          file: fileRef,
+          sub_type: isSticker ? 1 : 0,
+          ...(summary ? { summary: `[${summary}]` } : {}),
+        },
+      },
+    ];
+    const fallbackLabel = isSticker ? "表情包" : "图片";
+    const sentCtx: SentMessageContext = {
+      delivery,
+      chatKey,
+      text: summary ? `[${fallbackLabel}: ${summary}]` : `[${fallbackLabel}]`,
+      segments: [
+        {
+          type: "image",
+          data: {
+            ...(isSticker ? { sub_type: 1 } : {}),
+            summary: summary ?? fallbackLabel,
+          },
+        },
+      ],
+      replyToMessageId: quoteMessageId ?? null,
+      botQQ,
+    };
+
+    let sent: DeliveryRecord;
+    const fileSize = signedUrl ? (await stat(unit.filePath)).size : Number.NaN;
+
+    if (signedUrl && fileSize > MAX_INLINE_IMAGE_BYTES) {
+      sent = await this.#sendSegments(
+        kind,
+        chatId,
+        buildSegments(signedUrl),
+        sentCtx,
+      );
+    } else {
+      const bytes = await readFile(unit.filePath);
+
+      try {
+        sent = await this.#sendSegments(
+          kind,
+          chatId,
+          buildSegments(`base64://${bytes.toString("base64")}`),
+          sentCtx,
+        );
+      } catch (error) {
+        if (signedUrl && /\(HTTP 413\)/.test(errorMessage(error))) {
+          this.#logger.warn(
+            "Inline base64 sticker hit HTTP 413; retrying with signed media URL",
+            { deliveryId: delivery.id, stickerId, bytes: bytes.length },
+          );
+          sent = await this.#sendSegments(
+            kind,
+            chatId,
+            buildSegments(signedUrl),
+            sentCtx,
+          );
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    if (stickerId !== undefined) {
+      await this.#store.stickers.recordUsage(stickerId).catch(() => {});
+    }
+
+    return sent;
+  }
+
+  async #dispatchForward(
+    delivery: DeliveryRecord,
+    chatKey: ChatKey,
+    kind: ChatKind,
+    chatId: string,
+    unit: Extract<OutputUnit, { kind: "qq_forward" }>,
+    botQQ: string,
+  ): Promise<DeliveryRecord> {
+    if (kind === "private") {
+      const joined = `${unit.title}\n\n${unit.items.map((i) => i.text).join("\n\n")}`;
+      const segments: OneBotSegment[] = [
+        { type: "text", data: { text: joined } },
+      ];
+
+      return this.#sendSegments("private", chatId, segments, {
+        delivery,
+        chatKey,
+        text: joined,
+        segments,
+        replyToMessageId: null,
+        botQQ,
+      });
+    }
+
+    const botName =
+      this.#gateway.getSettings()?.bot.names[0]?.trim() || "树莓娘";
+    const { body } = await this.#gateway.callAction<{
+      message_id?: string | number;
+    }>("send_group_forward_msg", {
+      group_id: Number(chatId),
+      messages: unit.items.map((item) => ({
+        type: "node",
+        data: {
+          user_id: botQQ || "0",
+          nickname: botName,
+          content: [{ type: "text", data: { text: item.text } }],
+        },
+      })),
+      source: unit.title,
+      summary: `查看 ${unit.items.length} 条内容`,
+      prompt: `[${unit.title}]`,
+    });
+
+    assertOneBotOk("send_group_forward_msg", body);
+
+    return this.#markSent(
+      String(body.data?.message_id ?? `fwd-${delivery.id}`),
+      {
+        delivery,
+        chatKey,
+        text: `[${unit.title}]\n${unit.items.map((i) => i.text).join("\n")}`,
+        segments: [],
+        replyToMessageId: null,
+        botQQ,
+      },
+    );
+  }
+
+  async #sendSegments(
+    kind: ChatKind,
+    chatId: string,
+    wireSegments: OneBotSegment[],
     ctx: SentMessageContext,
   ): Promise<DeliveryRecord> {
-    const { body } = await this.#transport.callAction<{
+    const action =
+      kind === "group" ? "send_group_msg_async" : "send_private_msg_async";
+    const params =
+      kind === "group"
+        ? { group_id: Number(chatId), message: wireSegments }
+        : { user_id: Number(chatId), message: wireSegments };
+    const { body } = await this.#gateway.callAction<{
       delivery_id?: string;
       message_id?: string | number;
     }>(action, params);
+
+    assertOneBotOk(action, body, { allowAsync: true });
 
     const gatewayDeliveryId = body.data?.delivery_id ?? null;
 
     if (gatewayDeliveryId) {
       const updated = await this.#store.deliveries.updateStatus(
         ctx.delivery.id,
-        {
-          status: "queued",
-          gatewayDeliveryId,
-        },
+        { status: "queued", gatewayDeliveryId },
       );
 
       this.#spawnTracker(gatewayDeliveryId, ctx);
@@ -366,72 +399,11 @@ export class GatewayDispatcher {
       return updated ?? ctx.delivery;
     }
 
-    const msgId = body.data?.message_id
-      ? String(body.data.message_id)
-      : `sent-${ctx.delivery.id}`;
-
-    return this.#markSent(msgId, ctx);
-  }
-
-  async #dispatchForward(
-    delivery: DeliveryRecord,
-    chatKey: ChatKey,
-    kind: "group" | "private",
-    chatId: string,
-    unit: Extract<OutputUnit, { kind: "qq_forward" }>,
-    botQQ: string,
-  ): Promise<DeliveryRecord> {
-    if (kind === "private") {
-      const joined = `${unit.title}\n\n${unit.items.map((item) => item.text).join("\n\n")}`;
-      const segments: OneBotSegment[] = [
-        { type: "text", data: { text: joined } },
-      ];
-
-      return this.#sendAsyncMessage(
-        "send_private_msg_async",
-        { user_id: Number(chatId), message: segments },
-        {
-          delivery,
-          chatKey,
-          text: joined,
-          segments,
-          replyToMessageId: null,
-          botQQ,
-        },
-      );
-    }
-
-    const nodes = unit.items.map((item) => ({
-      type: "node",
-      data: {
-        user_id: botQQ || "0",
-        nickname: "树莓娘",
-        content: [{ type: "text", data: { text: item.text } }],
-      },
-    }));
-
-    const { body } = await this.#transport.callAction<{
-      message_id?: string | number;
-    }>("send_group_forward_msg", {
-      group_id: Number(chatId),
-      messages: nodes,
-      source: unit.title,
-      summary: `查看 ${unit.items.length} 条内容`,
-      prompt: `[${unit.title}]`,
-    });
-
-    const summaryText = `[${unit.title}]\n${unit.items.map((item) => item.text).join("\n")}`;
-
     return this.#markSent(
-      String(body.data?.message_id ?? `fwd-${delivery.id}`),
-      {
-        delivery,
-        chatKey,
-        text: summaryText,
-        segments: [],
-        replyToMessageId: null,
-        botQQ,
-      },
+      body.data?.message_id
+        ? String(body.data.message_id)
+        : `sent-${ctx.delivery.id}`,
+      ctx,
     );
   }
 
@@ -455,10 +427,11 @@ export class GatewayDispatcher {
     gatewayDeliveryId: string,
     ctx: SentMessageContext,
   ): Promise<void> {
-    const statusPath = `/api/v1/accounts/${encodeURIComponent(this.#account)}/message-status/${encodeURIComponent(gatewayDeliveryId)}`;
+    const statusPath = `/api/v1/accounts/${encodeURIComponent(this.#gateway.account)}/message-status/${encodeURIComponent(gatewayDeliveryId)}`;
     const startedAt = Date.now();
     const deadline = startedAt + this.#maxTrackMs;
     let attempt = 0;
+    let lastSig = "queued||";
 
     while (!this.#abort.signal.aborted) {
       const remainingMs = deadline - Date.now();
@@ -469,10 +442,11 @@ export class GatewayDispatcher {
 
       const nextDelayMs =
         this.#pollDelaysMs[Math.min(attempt, this.#pollDelaysMs.length - 1)]!;
-      const waitMs = Math.min(nextDelayMs, remainingMs);
 
       try {
-        await delay(waitMs, undefined, { signal: this.#abort.signal });
+        await delay(Math.min(nextDelayMs, remainingMs), undefined, {
+          signal: this.#abort.signal,
+        });
       } catch (error) {
         if (this.#abort.signal.aborted) {
           return;
@@ -484,20 +458,15 @@ export class GatewayDispatcher {
       attempt++;
 
       let res: FetchResponse<GatewayStatusResponse>;
-      let state: GatewayStatusResponse | null = null;
 
       try {
-        res = await this.#api.raw<GatewayStatusResponse>(statusPath, {
+        res = await this.#gateway.api.raw<GatewayStatusResponse>(statusPath, {
           signal: AbortSignal.any([
             AbortSignal.timeout(10_000),
             this.#abort.signal,
           ]),
           ignoreResponseError: true,
         });
-
-        if (res.ok && res._data) {
-          state = res._data;
-        }
       } catch (error) {
         if (this.#abort.signal.aborted) {
           return;
@@ -514,14 +483,15 @@ export class GatewayDispatcher {
       }
 
       if (res.status === 404) {
-        await this.#markFailed(
-          ctx.delivery.id,
-          ctx.chatKey,
-          "Gateway delivery status not found (evicted or restarted)",
-        );
+        await this.#store.deliveries.updateStatus(ctx.delivery.id, {
+          status: "failed",
+          error: "Gateway delivery status not found (evicted or restarted)",
+        });
 
         return;
       }
+
+      const state = res.ok ? res._data : null;
 
       if (!state) {
         continue;
@@ -537,20 +507,24 @@ export class GatewayDispatcher {
       }
 
       if (state.status === "failed") {
-        await this.#markFailed(
-          ctx.delivery.id,
-          ctx.chatKey,
-          state.error || state.reason || "gateway delivery failed",
-        );
+        await this.#store.deliveries.updateStatus(ctx.delivery.id, {
+          status: "failed",
+          error: state.error || state.reason || "gateway delivery failed",
+        });
 
         return;
       }
 
-      await this.#store.deliveries.updateStatus(ctx.delivery.id, {
-        status: state.status,
-        ...(state.attempts === undefined ? {} : { attempts: state.attempts }),
-        ...(state.error ? { error: state.error } : {}),
-      });
+      const sig = `${state.status}|${state.attempts ?? ""}|${state.error ?? ""}`;
+
+      if (sig !== lastSig) {
+        lastSig = sig;
+        await this.#store.deliveries.updateStatus(ctx.delivery.id, {
+          status: state.status,
+          ...(state.attempts === undefined ? {} : { attempts: state.attempts }),
+          ...(state.error ? { error: state.error } : {}),
+        });
+      }
     }
 
     if (this.#abort.signal.aborted) {
@@ -565,72 +539,43 @@ export class GatewayDispatcher {
       attempts: attempt,
       elapsedMs,
     });
-    await this.#markFailed(
-      ctx.delivery.id,
-      ctx.chatKey,
-      `Gateway delivery status tracking timed out after ${Math.round(elapsedMs / 1000)}s`,
-    );
+    await this.#store.deliveries.updateStatus(ctx.delivery.id, {
+      status: "failed",
+      error: `Gateway delivery status tracking timed out after ${Math.round(elapsedMs / 1000)}s`,
+    });
   }
 
   async #markSent(
     onebotMessageId: string,
     ctx: SentMessageContext,
   ): Promise<DeliveryRecord> {
-    const updated = await this.#store.deliveries.updateStatus(ctx.delivery.id, {
-      status: "sent",
-      onebotMessageId,
-    });
     const { kind, chatId } = parseChatKey(ctx.chatKey);
-    const settings = this.#transport.getSettings();
-
-    await this.#directory.ensureChatWithTitle(kind, chatId, {
-      enabled:
-        kind === "group"
-          ? (settings?.policy.groupDefaultMode ?? "mention_only") !== "off"
-          : (settings?.policy.privateDefaultEnabled ?? true),
-      triggerMode:
-        kind === "group"
-          ? (settings?.policy.groupDefaultMode ?? "mention_only")
-          : "smart_observe",
-    });
-
-    await this.#store.messages.capture({
-      kind,
-      chatId,
-      onebotMessageId,
-      userId: ctx.botQQ || "bot",
-      senderName: settings?.bot.names[0]?.trim() || "树莓娘",
-      text: ctx.text,
-      segments: ctx.segments,
-      replyToMessageId: ctx.replyToMessageId,
-      isBot: true,
-      mentionedBot: false,
-      sentAt: Date.now(),
-    });
-    await this.#store.conversations.pushOutputResult({
-      module: "qq_gateway",
-      status: "ok",
-      detail: "sent",
-      createdAt: Date.now(),
-    });
+    const settings = this.#gateway.getSettings();
+    const [updated] = await Promise.all([
+      this.#store.deliveries.updateStatus(ctx.delivery.id, {
+        status: "sent",
+        onebotMessageId,
+      }),
+      this.#gateway.ensureChatWithTitle(
+        kind,
+        chatId,
+        defaultChatOptions(kind, settings),
+      ),
+      this.#store.messages.capture({
+        kind,
+        chatId,
+        onebotMessageId,
+        userId: ctx.botQQ || "bot",
+        senderName: settings?.bot.names[0]?.trim() || "树莓娘",
+        text: ctx.text,
+        segments: ctx.segments,
+        replyToMessageId: ctx.replyToMessageId,
+        isBot: true,
+        mentionedBot: false,
+        sentAt: Date.now(),
+      }),
+    ]);
 
     return updated!;
-  }
-
-  async #markFailed(
-    deliveryId: number,
-    chatKey: ChatKey,
-    detail: string,
-  ): Promise<void> {
-    await this.#store.deliveries.updateStatus(deliveryId, {
-      status: "failed",
-      error: detail,
-    });
-    await this.#store.conversations.pushOutputResult({
-      module: "qq_gateway",
-      status: "error",
-      detail: `[${chatKey}] ${detail}`,
-      createdAt: Date.now(),
-    });
   }
 }

@@ -91,11 +91,16 @@ export interface MessageTraceSummary {
   hasTrace: boolean;
 }
 
-const stripInlineMarkdown = (text: string): string =>
-  text
-    .replaceAll(/\*\*([^*]+)\*\*/g, "$1")
-    .replaceAll(/\s+/g, " ")
-    .trim();
+interface RawTraceGroup {
+  id: string;
+  kind: AiTraceView["kind"];
+  chatKey: string | null;
+  messageIds: Set<number>;
+  steps: LlmCallRecord[];
+  failedJobs: Map<number, JobRecord>;
+  failedDeliveries: Map<number, DeliveryRecord>;
+  instruction: string | null;
+}
 
 const PURPOSE_LABELS: Record<string, string> = {
   dialog: "主对话",
@@ -110,205 +115,7 @@ const PURPOSE_LABELS: Record<string, string> = {
   report: "周报汇总",
 };
 
-function purposeLabelCn(purpose: string | undefined): string {
-  if (!purpose) {
-    return "记录";
-  }
-
-  if (PURPOSE_LABELS[purpose]) {
-    return PURPOSE_LABELS[purpose];
-  }
-
-  if (purpose.startsWith("subagent")) {
-    return "子代理";
-  }
-
-  return purpose;
-}
-
-function summarizeFallbackResponse(call: LlmCallRecord | undefined): string {
-  const raw = call?.responseText?.trim() ?? "";
-
-  if (!raw) {
-    if (call && call.toolCalls.length > 0) {
-      return `调用工具：${call.toolCalls.map((t) => t.name).join("、")}`;
-    }
-
-    return "";
-  }
-
-  if (raw.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(raw) as {
-        brief?: string;
-        action?: string;
-        reason?: string;
-        decisions?: { action?: string; reason?: string }[];
-        units?: unknown[];
-      };
-
-      if (typeof parsed.brief === "string" && parsed.brief.trim()) {
-        return stripInlineMarkdown(parsed.brief).slice(0, 140);
-      }
-
-      if (Array.isArray(parsed.decisions) && parsed.decisions.length > 0) {
-        const first = parsed.decisions[0]!;
-        const actLabel =
-          first.action === "reply"
-            ? "回复"
-            : first.action === "memory"
-              ? "记忆"
-              : "忽略";
-
-        return `${actLabel}：${first.reason ?? ""}`.trim().slice(0, 140);
-      }
-
-      if (typeof parsed.action === "string") {
-        const actLabel =
-          parsed.action === "reply"
-            ? "回复"
-            : parsed.action === "memory"
-              ? "记忆"
-              : "忽略";
-
-        return `${actLabel}：${parsed.reason ?? ""}`.trim().slice(0, 140);
-      }
-
-      if (Array.isArray(parsed.units) && parsed.units.length === 0) {
-        return "模型判断无需发言";
-      }
-    } catch {
-      // Fall through to plain preview.
-    }
-  }
-
-  return stripInlineMarkdown(raw).slice(0, 140);
-}
-
-function extractInstructionFromPreview(call: LlmCallRecord): string | null {
-  const raw = call.requestPreview;
-
-  if (!raw) {
-    return null;
-  }
-
-  const match = /"instruction":"((?:\\.|[^"\\]){1,400})"/.exec(raw);
-
-  if (!match?.[1]) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(`"${match[1]}"`) as string;
-  } catch {
-    return match[1];
-  }
-}
-
-const toSnippet = (
-  msg: MessageRecord,
-  assetMap: Map<number, MessageAssetRecord[]>,
-): TraceMessageSnippet => ({
-  id: msg.id,
-  onebotMessageId: msg.onebotMessageId,
-  senderName: msg.isBot ? "树莓娘" : msg.senderName,
-  userId: msg.userId,
-  isBot: msg.isBot,
-  text: msg.text,
-  sentAt: msg.sentAt,
-  replyToMessageId: msg.replyToMessageId,
-  assets: assetMap.get(msg.id) ?? [],
-});
-
-function parseDialogOutcome(steps: LlmCallRecord[]): TraceOutcome | null {
-  const dialogs = steps.filter((s) => s.purpose === "dialog");
-
-  for (let i = dialogs.length - 1; i >= 0; i--) {
-    const call = dialogs[i]!;
-
-    if (call.status === "error") {
-      return {
-        kind: "error",
-        label: "应答失败",
-        preview: call.error ?? "模型调用失败",
-      };
-    }
-
-    const raw = call.responseText?.trim();
-
-    if (!raw?.startsWith("{")) {
-      continue;
-    }
-
-    try {
-      const parsed = JSON.parse(raw) as {
-        units?: {
-          kind?: string;
-          text?: string;
-          emojiId?: string;
-          title?: string;
-        }[];
-      };
-
-      if (!Array.isArray(parsed.units)) {
-        continue;
-      }
-
-      if (parsed.units.length === 0) {
-        return { kind: "silent", label: "静默", preview: "模型判断无需发言" };
-      }
-
-      const firstReply = parsed.units.find(
-        (u) => u.kind === "qq_reply" || u.kind === "qq_forward",
-      );
-
-      if (firstReply) {
-        const text = (firstReply.text ?? firstReply.title ?? "")
-          .replaceAll(/\s+/g, " ")
-          .trim();
-
-        return {
-          kind: "reply",
-          label:
-            parsed.units.length > 1 ? `回复 ×${parsed.units.length}` : "已回复",
-          preview: text.slice(0, 140),
-        };
-      }
-
-      const firstReaction = parsed.units.find((u) => u.kind === "qq_reaction");
-
-      if (firstReaction) {
-        return {
-          kind: "reaction",
-          label: "表情回应",
-          preview: `贴表情 ${firstReaction.emojiId ?? ""}`.trim(),
-        };
-      }
-
-      if (parsed.units.some((u) => u.kind === "qq_poke")) {
-        return {
-          kind: "reaction",
-          label: "戳一戳",
-          preview: "戳了戳对方",
-        };
-      }
-
-      if (parsed.units.some((u) => u.kind === "qq_image")) {
-        return {
-          kind: "reaction",
-          label: "表情包",
-          preview: "发送了表情包",
-        };
-      }
-    } catch {
-      // Ignore malformed preview fragments.
-    }
-  }
-
-  return null;
-}
-
-const DELIVERY_KIND_LABELS: Record<DeliveryRecord["kind"], string> = {
+const DELIVERY_LABELS: Record<DeliveryRecord["kind"], string> = {
   qq_reply: "文本回复",
   qq_forward: "合并转发",
   qq_reaction: "表情回应",
@@ -323,12 +130,49 @@ const JOB_KIND_PURPOSES: Record<string, readonly string[]> = {
   guild_weekly_report: ["report"],
 };
 
-function summarizeDelivery(delivery: DeliveryRecord): string {
+const GATE_LABELS: Record<string, string> = {
+  reply: "回复",
+  memory: "记忆",
+  ignore: "忽略",
+};
+
+const cleanInline = (text: string, max = 140): string =>
+  text
+    .replaceAll(/\*\*([^*]+)\*\*/g, "$1")
+    .replaceAll(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+
+const purposeLabel = (purpose?: string): string =>
+  purpose
+    ? (PURPOSE_LABELS[purpose] ??
+      (purpose.startsWith("subagent") ? "子代理" : purpose))
+    : "记录";
+
+function parseJsonObj(raw?: string | null): Record<string, unknown> | null {
+  const s = raw?.trim();
+
+  if (!s?.startsWith("{")) {
+    return null;
+  }
+
+  try {
+    const v: unknown = JSON.parse(s);
+
+    return v && typeof v === "object" && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function summarizeDelivery(delivery: DeliveryRecord): string {
   const { payload } = delivery;
 
   switch (payload.kind) {
     case "qq_reply": {
-      return payload.text.replaceAll(/\s+/g, " ").trim().slice(0, 140);
+      return cleanInline(payload.text);
     }
 
     case "qq_forward": {
@@ -351,24 +195,182 @@ function summarizeDelivery(delivery: DeliveryRecord): string {
   }
 }
 
-const toFailedDeliveryView = (
-  delivery: DeliveryRecord,
-): TraceFailedDelivery => ({
-  id: delivery.id,
-  kind: delivery.kind,
-  label: DELIVERY_KIND_LABELS[delivery.kind],
-  summary: summarizeDelivery(delivery),
-  attempts: delivery.attempts,
-  error: delivery.error || "消息投递失败",
-  updatedAt: delivery.updatedAt,
+function parseDialogOutcome(steps: LlmCallRecord[]): TraceOutcome | null {
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const call = steps[i]!;
+
+    if (call.purpose !== "dialog") {
+      continue;
+    }
+
+    if (call.status === "error") {
+      return {
+        kind: "error",
+        label: "应答失败",
+        preview: call.error ?? "模型调用失败",
+      };
+    }
+
+    const units = parseJsonObj(call.responseText)?.units;
+
+    if (!Array.isArray(units)) {
+      continue;
+    }
+
+    if (units.length === 0) {
+      return { kind: "silent", label: "静默", preview: "模型判断无需发言" };
+    }
+
+    const list = units as {
+      kind?: string;
+      text?: string;
+      emojiId?: string;
+      title?: string;
+    }[];
+    const reply = list.find(
+      (u) => u.kind === "qq_reply" || u.kind === "qq_forward",
+    );
+
+    if (reply) {
+      return {
+        kind: "reply",
+        label: list.length > 1 ? `回复 ×${list.length}` : "已回复",
+        preview: cleanInline(reply.text ?? reply.title ?? ""),
+      };
+    }
+
+    const reaction = list.find((u) => u.kind === "qq_reaction");
+
+    if (reaction) {
+      return {
+        kind: "reaction",
+        label: "表情回应",
+        preview: `贴表情 ${reaction.emojiId ?? ""}`.trim(),
+      };
+    }
+
+    if (list.some((u) => u.kind === "qq_poke")) {
+      return { kind: "reaction", label: "戳一戳", preview: "戳了戳对方" };
+    }
+
+    if (list.some((u) => u.kind === "qq_image")) {
+      return { kind: "reaction", label: "表情包", preview: "发送了表情包" };
+    }
+  }
+
+  return null;
+}
+
+export function summarizeLlmCall(call?: LlmCallRecord): string {
+  if (!call) {
+    return "";
+  }
+
+  if (call.purpose === "dialog") {
+    const out = parseDialogOutcome([call]);
+
+    if (out) {
+      return out.preview || out.label;
+    }
+  }
+
+  if (call.purpose === "memory_update") {
+    return call.toolCalls.length > 0
+      ? `更新记忆（${call.toolCalls.length} 次操作）`
+      : "检查记忆，无需写入";
+  }
+
+  const parsed = parseJsonObj(call.responseText);
+
+  if (parsed) {
+    if (typeof parsed.brief === "string" && parsed.brief.trim()) {
+      return cleanInline(parsed.brief);
+    }
+
+    const first = Array.isArray(parsed.decisions)
+      ? (parsed.decisions[0] as
+          { action?: string; reason?: string } | undefined)
+      : typeof parsed.action === "string"
+        ? (parsed as { action?: string; reason?: string })
+        : undefined;
+
+    if (first) {
+      return cleanInline(
+        `${GATE_LABELS[first.action ?? ""] ?? "忽略"}：${first.reason ?? ""}`,
+      );
+    }
+
+    if (Array.isArray(parsed.units) && parsed.units.length === 0) {
+      return "模型判断无需发言";
+    }
+  }
+
+  if (call.responseText?.trim()) {
+    return cleanInline(call.responseText);
+  }
+
+  return call.toolCalls.length > 0
+    ? `调用工具：${call.toolCalls.map((t) => t.name).join("、")}`
+    : "";
+}
+
+function extractInstruction(call: LlmCallRecord): string | null {
+  const m = call.requestPreview
+    ? /"instruction":"((?:\\.|[^"\\]){1,400})"/.exec(call.requestPreview)
+    : null;
+
+  if (!m?.[1]) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(`"${m[1]}"`) as string;
+  } catch {
+    return m[1];
+  }
+}
+
+const jobMsgIds = (job: JobRecord, berry: BerryApp): number[] =>
+  berry.jobs.get(job.kind)?.referencedMessageIds?.(job.payload) ?? [];
+
+const invokeInstruction = (job?: JobRecord): string | null =>
+  job?.kind === "invoke" &&
+  "content" in job.payload &&
+  typeof job.payload.content === "string"
+    ? job.payload.content
+    : null;
+
+const toSnippet = (
+  m: MessageRecord,
+  assets: Map<number, MessageAssetRecord[]>,
+): TraceMessageSnippet => ({
+  id: m.id,
+  onebotMessageId: m.onebotMessageId,
+  senderName: m.isBot ? "树莓娘" : m.senderName,
+  userId: m.userId,
+  isBot: m.isBot,
+  text: m.text,
+  sentAt: m.sentAt,
+  replyToMessageId: m.replyToMessageId,
+  assets: assets.get(m.id) ?? [],
 });
 
-function toFailedJobView(
+const toFailedDelivery = (d: DeliveryRecord): TraceFailedDelivery => ({
+  id: d.id,
+  kind: d.kind,
+  label: DELIVERY_LABELS[d.kind],
+  summary: summarizeDelivery(d),
+  attempts: d.attempts,
+  error: d.error || "消息投递失败",
+  updatedAt: d.updatedAt,
+});
+
+function toFailedJob(
   berry: BerryApp,
   job: JobRecord,
-  messagesById: ReadonlyMap<number, MessageRecord>,
+  msgs: ReadonlyMap<number, MessageRecord>,
 ): TraceFailedJob {
-  const meta = berry.jobs.describeJob(job, { messagesById });
+  const meta = berry.jobs.describeJob(job, { messagesById: msgs });
 
   return {
     id: job.id,
@@ -382,69 +384,59 @@ function toFailedJobView(
   };
 }
 
-const jobMatchesPurpose = (kind: string, purpose: string): boolean =>
-  kind === purpose || (JOB_KIND_PURPOSES[kind]?.includes(purpose) ?? false);
-
 function computeOutcome(
   steps: LlmCallRecord[],
-  gateDecisions: GateDecisionRecord[],
-  replyMessages: TraceMessageSnippet[],
-  triggerMessages: TraceMessageSnippet[],
+  gates: GateDecisionRecord[],
+  replies: TraceMessageSnippet[],
+  triggers: TraceMessageSnippet[],
   failedJobs: TraceFailedJob[],
   failedDeliveries: TraceFailedDelivery[],
 ): TraceOutcome {
-  const failedStep = steps.find((s) => s.status === "error");
-  const dialogOutcome = parseDialogOutcome(steps);
+  const dialog = parseDialogOutcome(steps);
 
-  if (dialogOutcome?.kind === "error") {
-    return dialogOutcome;
+  if (dialog?.kind === "error") {
+    return dialog;
   }
 
-  if (failedJobs.length > 0) {
-    const first = failedJobs[0]!;
-
+  if (failedJobs[0]) {
     return {
       kind: "error",
-      label: `${first.label}失败`,
-      preview: first.lastError || first.summary,
+      label: `${failedJobs[0].label}失败`,
+      preview: failedJobs[0].lastError || failedJobs[0].summary,
     };
   }
 
-  if (failedDeliveries.length > 0) {
-    const first = failedDeliveries[0]!;
-
+  if (failedDeliveries[0]) {
     return {
       kind: "error",
       label: "投递失败",
-      preview: first.error || first.summary,
+      preview: failedDeliveries[0].error || failedDeliveries[0].summary,
     };
   }
+
+  const failedStep = steps.find((s) => s.status === "error");
 
   if (failedStep) {
     return {
       kind: "error",
-      label: `${purposeLabelCn(failedStep.purpose)}失败`,
+      label: `${purposeLabel(failedStep.purpose)}失败`,
       preview: failedStep.error ?? "模型调用异常",
     };
   }
 
-  if (dialogOutcome) {
-    return dialogOutcome;
+  if (dialog) {
+    return dialog;
   }
 
-  if (replyMessages.length > 0) {
+  if (replies[0]) {
     return {
       kind: "reply",
-      label:
-        replyMessages.length > 1 ? `回复 ×${replyMessages.length}` : "已回复",
-      preview: replyMessages[0]!.text
-        .replaceAll(/\s+/g, " ")
-        .trim()
-        .slice(0, 140),
+      label: replies.length > 1 ? `回复 ×${replies.length}` : "已回复",
+      preview: cleanInline(replies[0].text),
     };
   }
 
-  const failedAsset = triggerMessages
+  const failedAsset = triggers
     .flatMap((m) => m.assets)
     .find((a) => a.status === "failed");
 
@@ -456,46 +448,33 @@ function computeOutcome(
     };
   }
 
-  const latestGate = gateDecisions.at(-1);
+  const gate = gates.at(-1);
 
-  if (latestGate) {
-    if (latestGate.action === "ignore") {
-      return {
-        kind: "ignore",
-        label: "分流忽略",
-        preview: latestGate.reason,
-      };
-    }
-
-    if (latestGate.action === "memory") {
-      return {
-        kind: "memory",
-        label: "记忆提炼",
-        preview: latestGate.reason,
-      };
-    }
+  if (gate?.action === "ignore") {
+    return { kind: "ignore", label: "分流忽略", preview: gate.reason };
   }
 
-  const visionStep = [...steps].reverse().find((s) => s.purpose === "vision");
+  if (gate?.action === "memory") {
+    return { kind: "memory", label: "记忆提炼", preview: gate.reason };
+  }
 
-  if (visionStep) {
-    const text = stripInlineMarkdown(visionStep.responseText ?? "");
+  const vision = steps.findLast((s) => s.purpose === "vision");
+
+  if (vision) {
+    const text = cleanInline(vision.responseText ?? "");
 
     return text
-      ? { kind: "vision", label: "图像识别", preview: text.slice(0, 140) }
+      ? { kind: "vision", label: "图像识别", preview: text }
       : { kind: "error", label: "识图空白", preview: "视觉模型未返回正文" };
   }
 
-  const memStep = steps.find((s) => s.purpose === "memory_update");
+  const mem = steps.find((s) => s.purpose === "memory_update");
 
-  if (memStep) {
+  if (mem) {
     return {
       kind: "memory",
       label: "记忆提炼",
-      preview:
-        memStep.toolCalls.length > 0
-          ? `更新记忆 (${memStep.toolCalls.length} 次操作)`
-          : "检查记忆，无需写入",
+      preview: summarizeLlmCall(mem),
     };
   }
 
@@ -503,91 +482,87 @@ function computeOutcome(
 
   return {
     kind: "other",
-    label: purposeLabelCn(last?.purpose),
-    preview: summarizeFallbackResponse(last),
+    label: purposeLabel(last?.purpose),
+    preview: summarizeLlmCall(last),
   };
 }
 
-function finalizeTrace(input: {
-  id: string;
-  kind: AiTraceView["kind"];
-  chatKey: string | null;
-  chatTitle: string;
-  chatKind: "group" | "private" | null;
-  triggerMessages: TraceMessageSnippet[];
-  quotedMessages: TraceMessageSnippet[];
-  replyMessages: TraceMessageSnippet[];
-  instruction: string | null;
-  gateDecisions: GateDecisionRecord[];
-  steps: LlmCallRecord[];
-  failedJobs: TraceFailedJob[];
-  failedDeliveries: TraceFailedDelivery[];
-}): AiTraceView {
-  const orderedSteps = [...input.steps].sort(
+function finalizeTrace(
+  base: Omit<
+    AiTraceView,
+    | "status"
+    | "outcome"
+    | "totalDurationMs"
+    | "totalInputTokens"
+    | "totalCachedTokens"
+    | "totalOutputTokens"
+    | "hasCacheWarning"
+    | "startedAt"
+    | "endedAt"
+  >,
+): AiTraceView {
+  const steps = [...base.steps].sort(
     (a, b) => a.createdAt - b.createdAt || a.id - b.id,
   );
-  const totalDurationMs = orderedSteps.reduce(
-    (acc, s) => acc + s.durationMs,
-    0,
-  );
-  const totalInputTokens = orderedSteps.reduce(
-    (acc, s) => acc + s.inputTokens,
-    0,
-  );
-  const totalCachedTokens = orderedSteps.reduce(
-    (acc, s) => acc + s.cachedInputTokens,
-    0,
-  );
-  const totalOutputTokens = orderedSteps.reduce(
-    (acc, s) => acc + s.outputTokens,
-    0,
-  );
-  const hasCacheWarning = orderedSteps.some((s) => Boolean(s.cacheWarning));
+  let totalDurationMs = 0;
+  let totalInputTokens = 0;
+  let totalCachedTokens = 0;
+  let totalOutputTokens = 0;
+  let hasCacheWarning = false;
+  let hasStepError = false;
+  const times: number[] = [];
+
+  for (const s of steps) {
+    totalDurationMs += s.durationMs;
+    totalInputTokens += s.inputTokens;
+    totalCachedTokens += s.cachedInputTokens;
+    totalOutputTokens += s.outputTokens;
+    hasCacheWarning ||= Boolean(s.cacheWarning);
+    hasStepError ||= s.status === "error";
+    times.push(s.createdAt);
+  }
+
+  for (const g of base.gateDecisions) {
+    times.push(g.createdAt);
+  }
+
+  for (const m of base.triggerMessages) {
+    times.push(m.sentAt);
+  }
+
+  for (const j of base.failedJobs) {
+    times.push(j.updatedAt);
+  }
+
+  for (const d of base.failedDeliveries) {
+    times.push(d.updatedAt);
+  }
+
   const outcome = computeOutcome(
-    orderedSteps,
-    input.gateDecisions,
-    input.replyMessages,
-    input.triggerMessages,
-    input.failedJobs,
-    input.failedDeliveries,
+    steps,
+    base.gateDecisions,
+    base.replyMessages,
+    base.triggerMessages,
+    base.failedJobs,
+    base.failedDeliveries,
   );
-  const hasFailedAsset = input.triggerMessages
-    .flatMap((m) => m.assets)
-    .some((a) => a.status === "failed");
-  const status: "ok" | "error" =
-    orderedSteps.some((s) => s.status === "error") ||
-    outcome.kind === "error" ||
-    hasFailedAsset ||
-    input.failedJobs.length > 0 ||
-    input.failedDeliveries.length > 0
-      ? "error"
-      : "ok";
-  const timestamps = [
-    ...orderedSteps.map((s) => s.createdAt),
-    ...input.gateDecisions.map((g) => g.createdAt),
-    ...input.triggerMessages.map((m) => m.sentAt),
-    ...input.failedJobs.map((j) => j.updatedAt),
-    ...input.failedDeliveries.map((d) => d.updatedAt),
-  ];
-  const startedAt =
-    timestamps.length > 0 ? Math.min(...timestamps) : Date.now();
-  const endedAt = timestamps.length > 0 ? Math.max(...timestamps) : startedAt;
+  const hasFailedAsset = base.triggerMessages.some((m) =>
+    m.assets.some((a) => a.status === "failed"),
+  );
+  const startedAt = times.length > 0 ? Math.min(...times) : Date.now();
+  const endedAt = times.length > 0 ? Math.max(...times) : startedAt;
 
   return {
-    id: input.id,
-    kind: input.kind,
-    chatKey: input.chatKey,
-    chatTitle: input.chatTitle,
-    chatKind: input.chatKind,
-    triggerMessages: input.triggerMessages,
-    quotedMessages: input.quotedMessages,
-    replyMessages: input.replyMessages,
-    instruction: input.instruction,
-    gateDecisions: input.gateDecisions,
-    steps: orderedSteps,
-    failedJobs: input.failedJobs,
-    failedDeliveries: input.failedDeliveries,
-    status,
+    ...base,
+    steps,
+    status:
+      hasStepError ||
+      outcome.kind === "error" ||
+      hasFailedAsset ||
+      base.failedJobs.length > 0 ||
+      base.failedDeliveries.length > 0
+        ? "error"
+        : "ok",
     outcome,
     totalDurationMs,
     totalInputTokens,
@@ -599,10 +574,167 @@ function finalizeTrace(input: {
   };
 }
 
-function collectJobMessageIds(job: JobRecord, berry: BerryApp): number[] {
-  const def = berry.jobs.get(job.kind);
+async function hydrateGroups(
+  berry: BerryApp,
+  groups: RawTraceGroup[],
+  chatByKey: ReadonlyMap<string, ChatConfig>,
+  quoteHops = 1,
+): Promise<AiTraceView[]> {
+  const triggerIds = [...new Set(groups.flatMap((g) => [...g.messageIds]))];
+  const [triggers, gateMap] = await Promise.all([
+    berry.store.messages.getByIds(triggerIds),
+    berry.store.gate.listByMessageIds(triggerIds),
+  ]);
+  const msgById = new Map(triggers.map((m) => [m.id, m]));
 
-  return def?.referencedMessageIds?.(job.payload) ?? [];
+  // Batch quoted lookups (1 or 2 hops) and bot replies per chatKey in parallel.
+  const quotedLookup = new Map<string, MessageRecord>();
+  let frontier = triggers;
+
+  for (let hop = 0; hop < quoteHops && frontier.length > 0; hop++) {
+    const byChat = new Map<string, Set<string>>();
+
+    for (const m of frontier) {
+      if (
+        m.replyToMessageId &&
+        !quotedLookup.has(`${m.chatKey}\0${m.replyToMessageId}`)
+      ) {
+        const set = byChat.get(m.chatKey) ?? new Set<string>();
+
+        set.add(m.replyToMessageId);
+        byChat.set(m.chatKey, set);
+      }
+    }
+
+    if (byChat.size === 0) {
+      break;
+    }
+
+    const found = await Promise.all(
+      [...byChat].map(
+        async ([ck, ids]) =>
+          [
+            ck,
+            await berry.store.messages.findByOnebotIds(ck, [...ids]),
+          ] as const,
+      ),
+    );
+    const nextFrontier: MessageRecord[] = [];
+
+    for (const [ck, map] of found) {
+      for (const [obId, rec] of map) {
+        quotedLookup.set(`${ck}\0${obId}`, rec);
+        nextFrontier.push(rec);
+      }
+    }
+
+    frontier = nextFrontier;
+  }
+
+  const replyTargetsByChat = new Map<string, Set<string>>();
+
+  for (const m of triggers) {
+    const set = replyTargetsByChat.get(m.chatKey) ?? new Set<string>();
+
+    set.add(m.onebotMessageId);
+    replyTargetsByChat.set(m.chatKey, set);
+  }
+
+  const replyEntries = await Promise.all(
+    [...replyTargetsByChat].map(
+      async ([ck, ids]) =>
+        [
+          ck,
+          await berry.store.messages.findBotRepliesTo(ck, [...ids]),
+        ] as const,
+    ),
+  );
+  const repliesLookup = new Map<string, MessageRecord[]>();
+
+  for (const [ck, list] of replyEntries) {
+    for (const r of list) {
+      if (!r.replyToMessageId) {
+        continue;
+      }
+
+      const key = `${ck}\0${r.replyToMessageId}`;
+      const bucket = repliesLookup.get(key);
+
+      if (bucket) {
+        bucket.push(r);
+      } else {
+        repliesLookup.set(key, [r]);
+      }
+    }
+  }
+
+  const allMsgIds = [
+    ...new Set([
+      ...triggers.map((m) => m.id),
+      ...[...quotedLookup.values()].map((m) => m.id),
+      ...[...repliesLookup.values()].flat().map((m) => m.id),
+    ]),
+  ];
+  const assetMap = await berry.store.assets.listForMessages(allMsgIds);
+
+  return groups.map((g) => {
+    const tMsgs = [...g.messageIds]
+      .map((id) => msgById.get(id))
+      .filter((m): m is MessageRecord => Boolean(m))
+      .sort((a, b) => a.sentAt - b.sentAt || a.id - b.id);
+    const chatKey = g.chatKey ?? tMsgs[0]?.chatKey ?? null;
+    const chat = chatKey ? chatByKey.get(chatKey) : undefined;
+    const quotedList: TraceMessageSnippet[] = [];
+    const seenQuoted = new Set<number>(tMsgs.map((m) => m.id));
+    const replyList: TraceMessageSnippet[] = [];
+    const seenReplies = new Set<number>();
+
+    for (const m of tMsgs) {
+      let qId = m.replyToMessageId;
+
+      for (let hop = 0; hop < quoteHops && qId; hop++) {
+        const q = quotedLookup.get(`${m.chatKey}\0${qId}`);
+
+        if (!q || seenQuoted.has(q.id)) {
+          break;
+        }
+
+        seenQuoted.add(q.id);
+        quotedList.push(toSnippet(q, assetMap));
+        qId = q.replyToMessageId;
+      }
+
+      for (const r of repliesLookup.get(`${m.chatKey}\0${m.onebotMessageId}`) ??
+        []) {
+        if (!seenReplies.has(r.id)) {
+          seenReplies.add(r.id);
+          replyList.push(toSnippet(r, assetMap));
+        }
+      }
+    }
+
+    return finalizeTrace({
+      id: g.id,
+      kind: g.kind,
+      chatKey,
+      chatTitle: chat?.title || chat?.chatId || chatKey || "全局任务",
+      chatKind: chat?.kind ?? tMsgs[0]?.kind ?? null,
+      triggerMessages: tMsgs.map((m) => toSnippet(m, assetMap)),
+      quotedMessages: quotedList,
+      replyMessages: replyList,
+      instruction: g.instruction,
+      gateDecisions: [...g.messageIds]
+        .flatMap((id) => gateMap.get(id) ?? [])
+        .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id),
+      steps: g.steps,
+      failedJobs: [...g.failedJobs.values()]
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.id - a.id)
+        .map((job) => toFailedJob(berry, job, msgById)),
+      failedDeliveries: [...g.failedDeliveries.values()]
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.id - a.id)
+        .map(toFailedDelivery),
+    });
+  });
 }
 
 export async function buildMessageTrace(
@@ -615,72 +747,131 @@ export async function buildMessageTrace(
     return null;
   }
 
-  const [chats, gateMap, jobs, replyRecords] = await Promise.all([
-    berry.store.chats.list(),
-    berry.store.gate.listByMessageIds([message.id]),
+  const [chat, jobs] = await Promise.all([
+    berry.store.chats.get(message.chatKey),
     berry.store.jobs.list({ chatKey: message.chatKey, limit: 120 }),
-    berry.store.messages.findBotRepliesTo(message.chatKey, [
-      message.onebotMessageId,
-    ]),
   ]);
-
-  const chat = chats.find((c) => c.chatKey === message.chatKey) ?? null;
-  const relatedJobs = jobs.filter((job) =>
-    collectJobMessageIds(job, berry).includes(message.id),
+  const relatedJobs = jobs.filter((j) =>
+    jobMsgIds(j, berry).includes(message.id),
   );
-  const jobIds = relatedJobs.map((j) => j.id);
-
-  // Follow up to 2 hops of quoted messages for context clarity.
-  const quotedRecords: MessageRecord[] = [];
-  const seenMsgIds = new Set<number>([message.id]);
-  let currentReplyId = message.replyToMessageId;
-
-  for (let hop = 0; hop < 2 && currentReplyId; hop++) {
-    const quoted = await berry.store.messages.findByOnebotId(
-      message.chatKey,
-      currentReplyId,
-    );
-
-    if (!quoted || seenMsgIds.has(quoted.id)) {
-      break;
-    }
-
-    seenMsgIds.add(quoted.id);
-    quotedRecords.push(quoted);
-    currentReplyId = quoted.replyToMessageId;
-  }
-
-  const allMsgIds = [
-    message.id,
-    ...quotedRecords.map((m) => m.id),
-    ...replyRecords.map((m) => m.id),
-  ];
-  const assetMap = await berry.store.assets.listForMessages(allMsgIds);
-
-  const calls = await berry.store.usage.listForTrace({
-    jobIds,
+  const steps = await berry.store.usage.listForTrace({
+    jobIds: relatedJobs.map((j) => j.id),
     messageId: message.id,
   });
-  const msgLookup = new Map<number, MessageRecord>([[message.id, message]]);
-  const failedJobs = relatedJobs
-    .filter((job) => job.state === "failed")
-    .map((job) => toFailedJobView(berry, job, msgLookup));
-
-  return finalizeTrace({
+  const group: RawTraceGroup = {
     id: `msg:${message.id}`,
     kind: "message",
     chatKey: message.chatKey,
-    chatTitle: chat?.title || message.chatId,
-    chatKind: message.kind,
-    triggerMessages: [toSnippet(message, assetMap)],
-    quotedMessages: quotedRecords.map((m) => toSnippet(m, assetMap)),
-    replyMessages: replyRecords.map((m) => toSnippet(m, assetMap)),
+    messageIds: new Set([message.id]),
+    steps,
+    failedJobs: new Map(
+      relatedJobs.filter((j) => j.state === "failed").map((j) => [j.id, j]),
+    ),
+    failedDeliveries: new Map(),
     instruction: null,
-    gateDecisions: gateMap.get(message.id) ?? [],
-    steps: calls,
-    failedJobs,
-    failedDeliveries: [],
-  });
+  };
+  const chatMap = chat ? new Map([[chat.chatKey, chat]]) : new Map();
+
+  return (await hydrateGroups(berry, [group], chatMap, 2))[0] ?? null;
+}
+
+export async function buildTraceById(
+  berry: BerryApp,
+  rawId: string,
+): Promise<AiTraceView | null> {
+  const sepIdx = rawId.indexOf(":");
+  const prefix = sepIdx > 0 ? rawId.slice(0, sepIdx) : "";
+  const numId = sepIdx > 0 ? Number(rawId.slice(sepIdx + 1)) : 0;
+
+  if (!Number.isInteger(numId) || numId < 1) {
+    return null;
+  }
+
+  if (prefix === "msg") {
+    return buildMessageTrace(berry, numId);
+  }
+
+  let group: RawTraceGroup | null = null;
+
+  if (prefix === "job") {
+    const [job] = await berry.store.jobs.getByIds([numId]);
+
+    if (!job) {
+      return null;
+    }
+
+    const msgIds = jobMsgIds(job, berry);
+
+    if (msgIds[0]) {
+      return buildMessageTrace(berry, msgIds[0]);
+    }
+
+    const steps = await berry.store.usage.listForTrace({ jobIds: [job.id] });
+
+    group = {
+      id: `job:${job.id}`,
+      kind: "job",
+      chatKey: job.chatKey || null,
+      messageIds: new Set(),
+      steps,
+      failedJobs: job.state === "failed" ? new Map([[job.id, job]]) : new Map(),
+      failedDeliveries: new Map(),
+      instruction:
+        invokeInstruction(job) ??
+        steps.map(extractInstruction).find(Boolean) ??
+        null,
+    };
+  } else if (prefix === "delivery") {
+    const d = (await berry.store.deliveries.list(200)).find(
+      (x) => x.id === numId,
+    );
+
+    if (!d) {
+      return null;
+    }
+
+    group = {
+      id: `delivery:${d.id}`,
+      kind: "delivery",
+      chatKey: d.chatKey,
+      messageIds: new Set(),
+      steps: [],
+      failedJobs: new Map(),
+      failedDeliveries:
+        d.status === "failed" ? new Map([[d.id, d]]) : new Map(),
+      instruction: null,
+    };
+  } else if (prefix === "call") {
+    const call = (
+      await berry.store.usage.listRecent({ limit: 200 })
+    ).items.find((c) => c.id === numId);
+
+    if (!call) {
+      return null;
+    }
+
+    group = {
+      id: `call:${call.id}`,
+      kind: "standalone",
+      chatKey: call.chatKey,
+      messageIds: new Set(),
+      steps: [call],
+      failedJobs: new Map(),
+      failedDeliveries: new Map(),
+      instruction: extractInstruction(call),
+    };
+  }
+
+  if (!group) {
+    return null;
+  }
+
+  const chat = group.chatKey
+    ? await berry.store.chats.get(group.chatKey)
+    : null;
+  const chatMap = chat ? new Map([[chat.chatKey, chat]]) : new Map();
+
+  return (await hydrateGroups(berry, [group], chatMap, 2))[0] ?? null;
 }
 
 export async function buildAiTraces(
@@ -692,8 +883,13 @@ export async function buildAiTraces(
     scope?: "all" | "active" | "error";
     search?: string;
     limit?: number;
+    summary?: boolean;
   } = {},
-): Promise<{ items: AiTraceView[]; total: number }> {
+): Promise<{
+  items: AiTraceView[];
+  total: number;
+  jobCounts: Awaited<ReturnType<BerryApp["store"]["jobs"]["counts"]>>;
+}> {
   const limit = Math.min(120, Math.max(1, filter.limit ?? 50));
   const errorOnly = filter.scope === "error" || filter.status === "error";
 
@@ -704,6 +900,7 @@ export async function buildAiTraces(
     failedJobRows,
     failedAssetRows,
     failedDeliveryRows,
+    jobCounts,
   ] = await Promise.all([
     berry.store.usage.listRecent({
       chatKey: filter.chatKey,
@@ -712,42 +909,24 @@ export async function buildAiTraces(
       limit: 200,
     }),
     berry.store.chats.list(),
-    berry.store.jobs.list({
-      chatKey: filter.chatKey,
-      limit: 160,
-    }),
+    berry.store.jobs.list({ chatKey: filter.chatKey, limit: 160 }),
     berry.store.jobs.list({
       chatKey: filter.chatKey,
       state: "failed",
       limit: 100,
     }),
-    errorOnly
-      ? berry.store.assets.listFailed({
-          chatKey: filter.chatKey,
-          limit: 80,
-        })
-      : Promise.resolve([]),
-    errorOnly
-      ? berry.store.deliveries.listFailed({
-          chatKey: filter.chatKey,
-          limit: 60,
-        })
-      : Promise.resolve([]),
+    berry.store.assets.listFailed({ chatKey: filter.chatKey, limit: 80 }),
+    berry.store.deliveries.listFailed({
+      chatKey: filter.chatKey,
+      limit: 60,
+    }),
+    berry.store.jobs.counts(berry.jobs.kindsForLane("background")),
   ]);
 
-  const chatByKey = new Map<string, ChatConfig>(
-    chats.map((c) => [c.chatKey, c]),
+  const chatByKey = new Map(chats.map((c) => [c.chatKey, c]));
+  const jobById = new Map<number, JobRecord>(
+    [...recentJobs, ...failedJobRows].map((j) => [j.id, j]),
   );
-  const jobById = new Map<number, JobRecord>();
-
-  for (const job of recentJobs) {
-    jobById.set(job.id, job);
-  }
-
-  for (const job of failedJobRows) {
-    jobById.set(job.id, job);
-  }
-
   const missingJobIds = [
     ...new Set(
       initialCalls
@@ -757,333 +936,134 @@ export async function buildAiTraces(
   ];
 
   if (missingJobIds.length > 0) {
-    const extraJobs = await berry.store.jobs.getByIds(missingJobIds);
-
-    for (const job of extraJobs) {
-      jobById.set(job.id, job);
+    for (const j of await berry.store.jobs.getByIds(missingJobIds)) {
+      jobById.set(j.id, j);
     }
   }
 
-  // When filtering by error or purpose, hydrate sibling LLM steps so each trace shows its full timeline.
   let allCalls = initialCalls;
 
   if (errorOnly || Boolean(filter.purpose)) {
-    const hydrateJobIds = new Set<number>();
-    const hydrateMsgIds = new Set<number>();
+    const jobIds = new Set<number>();
+    const msgIds = new Set<number>();
 
-    for (const call of initialCalls) {
-      if (call.jobId !== null) {
-        hydrateJobIds.add(call.jobId);
+    for (const c of initialCalls) {
+      if (c.jobId !== null) {
+        jobIds.add(c.jobId);
       }
 
-      for (const mid of call.messageIds) {
-        hydrateMsgIds.add(mid);
-      }
-    }
-
-    for (const job of failedJobRows) {
-      hydrateJobIds.add(job.id);
-      for (const mid of collectJobMessageIds(job, berry)) {
-        hydrateMsgIds.add(mid);
+      for (const mid of c.messageIds) {
+        msgIds.add(mid);
       }
     }
 
-    for (const asset of failedAssetRows) {
-      hydrateMsgIds.add(asset.messageId);
+    for (const j of failedJobRows) {
+      jobIds.add(j.id);
+      for (const mid of jobMsgIds(j, berry)) {
+        msgIds.add(mid);
+      }
     }
 
-    const siblingCalls = await berry.store.usage.listForGroups({
-      jobIds: [...hydrateJobIds],
-      messageIds: [...hydrateMsgIds],
+    for (const a of failedAssetRows) {
+      msgIds.add(a.messageId);
+    }
+
+    const siblings = await berry.store.usage.listForTrace({
+      jobIds: [...jobIds],
+      messageIds: [...msgIds],
       limit: 400,
     });
-    const mergedById = new Map<number, LlmCallRecord>();
 
-    for (const call of initialCalls) {
-      mergedById.set(call.id, call);
-    }
-
-    for (const call of siblingCalls) {
-      mergedById.set(call.id, call);
-    }
-
-    allCalls = [...mergedById.values()];
+    allCalls = [
+      ...new Map([...initialCalls, ...siblings].map((c) => [c.id, c])).values(),
+    ];
   }
 
-  // Map each call / failed job / failed asset / failed delivery to its canonical group key.
-  interface RawGroup {
-    id: string;
-    kind: AiTraceView["kind"];
-    chatKey: string | null;
-    messageIds: Set<number>;
-    jobIds: Set<number>;
-    steps: LlmCallRecord[];
-    failedJobs: Map<number, JobRecord>;
-    failedDeliveries: Map<number, DeliveryRecord>;
-    instruction: string | null;
-  }
+  const groups = new Map<string, RawTraceGroup>();
 
-  const groups = new Map<string, RawGroup>();
-
-  function getOrCreate(
-    key: string,
+  function ensureGroup(
+    id: string,
     kind: AiTraceView["kind"],
     chatKey: string | null,
-  ): RawGroup {
-    let g = groups.get(key);
+  ) {
+    let g = groups.get(id);
 
     if (!g) {
       g = {
-        id: key,
+        id,
         kind,
         chatKey,
         messageIds: new Set(),
-        jobIds: new Set(),
         steps: [],
         failedJobs: new Map(),
         failedDeliveries: new Map(),
         instruction: null,
       };
-      groups.set(key, g);
+      groups.set(id, g);
     }
 
     return g;
   }
 
-  function attachJobToGroup(job: JobRecord): RawGroup {
-    const jobMsgIds = collectJobMessageIds(job, berry);
-    const chatKey = job.chatKey || null;
-    let group: RawGroup;
-
-    if (jobMsgIds.length > 0) {
-      group = getOrCreate(`msg:${jobMsgIds[0]!}`, "message", chatKey);
-      for (const mid of jobMsgIds) {
-        group.messageIds.add(mid);
-      }
-    } else {
-      group = getOrCreate(`job:${job.id}`, "job", chatKey);
-    }
-
-    group.jobIds.add(job.id);
-    if (job.state === "failed") {
-      group.failedJobs.set(job.id, job);
-    }
-
-    if (
-      !group.instruction &&
-      job.kind === "invoke" &&
-      "content" in job.payload &&
-      typeof job.payload.content === "string"
-    ) {
-      group.instruction = job.payload.content;
-    }
-
-    return group;
-  }
-
   for (const call of allCalls) {
     const job = call.jobId === null ? undefined : jobById.get(call.jobId);
-    const jobMsgIds = job ? collectJobMessageIds(job, berry) : [];
-    const callMsgIds = call.messageIds.length > 0 ? call.messageIds : jobMsgIds;
+    const msgIds =
+      call.messageIds.length > 0
+        ? call.messageIds
+        : job
+          ? jobMsgIds(job, berry)
+          : [];
+    const g =
+      msgIds[0] === undefined
+        ? job
+          ? ensureGroup(`job:${job.id}`, "job", call.chatKey)
+          : ensureGroup(`call:${call.id}`, "standalone", call.chatKey)
+        : ensureGroup(`msg:${msgIds[0]}`, "message", call.chatKey);
 
-    let group: RawGroup;
-
-    if (callMsgIds.length > 0) {
-      const anchorId = callMsgIds[0]!;
-
-      group = getOrCreate(`msg:${anchorId}`, "message", call.chatKey);
-      for (const mid of callMsgIds) {
-        group.messageIds.add(mid);
-      }
-    } else if (job) {
-      group = getOrCreate(`job:${job.id}`, "job", call.chatKey);
-    } else {
-      group = getOrCreate(`call:${call.id}`, "standalone", call.chatKey);
+    for (const mid of msgIds) {
+      g.messageIds.add(mid);
     }
 
-    if (job) {
-      group.jobIds.add(job.id);
-      if (job.state === "failed") {
-        group.failedJobs.set(job.id, job);
-      }
+    if (job?.state === "failed") {
+      g.failedJobs.set(job.id, job);
     }
 
-    if (!group.instruction) {
-      if (
-        job?.kind === "invoke" &&
-        "content" in job.payload &&
-        typeof job.payload.content === "string"
-      ) {
-        group.instruction = job.payload.content;
-      } else {
-        group.instruction = extractInstructionFromPreview(call);
-      }
-    }
-
-    group.steps.push(call);
+    g.instruction ??= invokeInstruction(job) ?? extractInstruction(call);
+    g.steps.push(call);
   }
 
   for (const job of failedJobRows) {
-    attachJobToGroup(job);
+    const msgIds = jobMsgIds(job, berry);
+    const g =
+      msgIds[0] === undefined
+        ? ensureGroup(`job:${job.id}`, "job", job.chatKey || null)
+        : ensureGroup(`msg:${msgIds[0]}`, "message", job.chatKey || null);
+
+    for (const mid of msgIds) {
+      g.messageIds.add(mid);
+    }
+
+    g.failedJobs.set(job.id, job);
+    g.instruction ??= invokeInstruction(job);
   }
 
   for (const asset of failedAssetRows) {
-    const group = getOrCreate(
+    ensureGroup(
       `msg:${asset.messageId}`,
       "message",
       asset.chatKey,
-    );
-
-    group.messageIds.add(asset.messageId);
+    ).messageIds.add(asset.messageId);
   }
 
-  for (const delivery of failedDeliveryRows) {
-    const group = getOrCreate(
-      `delivery:${delivery.id}`,
-      "delivery",
-      delivery.chatKey,
-    );
-
-    group.failedDeliveries.set(delivery.id, delivery);
-  }
-
-  // Batch load all referenced messages, their assets, gate decisions, and bot replies.
-  const allTriggerMsgIds = [
-    ...new Set([...groups.values()].flatMap((g) => [...g.messageIds])),
-  ];
-  const [triggerRecords, gateMap] = await Promise.all([
-    berry.store.messages.getByIds(allTriggerMsgIds),
-    berry.store.gate.listByMessageIds(allTriggerMsgIds),
-  ]);
-  const msgById = new Map(triggerRecords.map((m) => [m.id, m]));
-
-  // Load 1-hop quoted messages & bot replies grouped by chatKey.
-  const quotedLookupPairs = new Map<string, Set<string>>();
-  const replyLookupByChat = new Map<string, Set<string>>();
-
-  for (const msg of triggerRecords) {
-    if (msg.replyToMessageId) {
-      const set = quotedLookupPairs.get(msg.chatKey) ?? new Set<string>();
-
-      set.add(msg.replyToMessageId);
-      quotedLookupPairs.set(msg.chatKey, set);
-    }
-
-    const rset = replyLookupByChat.get(msg.chatKey) ?? new Set<string>();
-
-    rset.add(msg.onebotMessageId);
-    replyLookupByChat.set(msg.chatKey, rset);
-  }
-
-  const quotedByChatAndObId = new Map<string, MessageRecord>();
-
-  for (const [ck, obIds] of quotedLookupPairs) {
-    for (const obId of obIds) {
-      const found = await berry.store.messages.findByOnebotId(ck, obId);
-
-      if (found) {
-        quotedByChatAndObId.set(`${ck}\0${obId}`, found);
-      }
-    }
-  }
-
-  const botRepliesByChatAndTarget = new Map<string, MessageRecord[]>();
-
-  for (const [ck, obIds] of replyLookupByChat) {
-    const replies = await berry.store.messages.findBotRepliesTo(ck, [...obIds]);
-
-    for (const r of replies) {
-      if (!r.replyToMessageId) {
-        continue;
-      }
-
-      const key = `${ck}\0${r.replyToMessageId}`;
-      const list = botRepliesByChatAndTarget.get(key);
-
-      if (list) {
-        list.push(r);
-      } else {
-        botRepliesByChatAndTarget.set(key, [r]);
-      }
-    }
-  }
-
-  const allLoadedMsgIds = [
-    ...new Set([
-      ...triggerRecords.map((m) => m.id),
-      ...[...quotedByChatAndObId.values()].map((m) => m.id),
-      ...[...botRepliesByChatAndTarget.values()].flat().map((m) => m.id),
-    ]),
-  ];
-  const assetMap = await berry.store.assets.listForMessages(allLoadedMsgIds);
-
-  let traces: AiTraceView[] = [];
-
-  for (const g of groups.values()) {
-    const tMsgs = [...g.messageIds]
-      .map((id) => msgById.get(id))
-      .filter((m): m is MessageRecord => Boolean(m))
-      .sort((a, b) => a.sentAt - b.sentAt || a.id - b.id);
-
-    const chatKey = g.chatKey ?? tMsgs[0]?.chatKey ?? null;
-    const chat = chatKey ? chatByKey.get(chatKey) : undefined;
-    const quotedList: TraceMessageSnippet[] = [];
-    const seenQuoted = new Set<number>(tMsgs.map((m) => m.id));
-    const replyList: TraceMessageSnippet[] = [];
-    const seenReplies = new Set<number>();
-
-    for (const m of tMsgs) {
-      if (m.replyToMessageId) {
-        const q = quotedByChatAndObId.get(
-          `${m.chatKey}\0${m.replyToMessageId}`,
-        );
-
-        if (q && !seenQuoted.has(q.id)) {
-          seenQuoted.add(q.id);
-          quotedList.push(toSnippet(q, assetMap));
-        }
-      }
-
-      for (const r of botRepliesByChatAndTarget.get(
-        `${m.chatKey}\0${m.onebotMessageId}`,
-      ) ?? []) {
-        if (!seenReplies.has(r.id)) {
-          seenReplies.add(r.id);
-          replyList.push(toSnippet(r, assetMap));
-        }
-      }
-    }
-
-    const gateDecisions = [...g.messageIds]
-      .flatMap((id) => gateMap.get(id) ?? [])
-      .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
-    const failedJobs = [...g.failedJobs.values()]
-      .sort((a, b) => b.updatedAt - a.updatedAt || b.id - a.id)
-      .map((job) => toFailedJobView(berry, job, msgById));
-    const failedDeliveries = [...g.failedDeliveries.values()]
-      .sort((a, b) => b.updatedAt - a.updatedAt || b.id - a.id)
-      .map(toFailedDeliveryView);
-
-    traces.push(
-      finalizeTrace({
-        id: g.id,
-        kind: g.kind,
-        chatKey,
-        chatTitle: chat?.title || chat?.chatId || chatKey || "全局任务",
-        chatKind: chat?.kind ?? tMsgs[0]?.kind ?? null,
-        triggerMessages: tMsgs.map((m) => toSnippet(m, assetMap)),
-        quotedMessages: quotedList,
-        replyMessages: replyList,
-        instruction: g.instruction,
-        gateDecisions,
-        steps: g.steps,
-        failedJobs,
-        failedDeliveries,
-      }),
+  for (const d of failedDeliveryRows) {
+    ensureGroup(`delivery:${d.id}`, "delivery", d.chatKey).failedDeliveries.set(
+      d.id,
+      d,
     );
   }
 
-  // Apply high-level filters.
+  let traces = await hydrateGroups(berry, [...groups.values()], chatByKey, 1);
+
   if (filter.status) {
     traces = traces.filter((t) => t.status === filter.status);
   }
@@ -1100,83 +1080,83 @@ export async function buildAiTraces(
   }
 
   if (filter.purpose) {
-    const purpose = filter.purpose;
+    const p = filter.purpose;
 
-    traces = traces.filter((t) => {
-      if (purpose === "subagent") {
-        return t.steps.some((s) => s.purpose.startsWith("subagent"));
-      }
-
-      if (t.steps.some((s) => s.purpose === purpose)) {
-        return true;
-      }
-
-      if (t.failedJobs.some((j) => jobMatchesPurpose(j.kind, purpose))) {
-        return true;
-      }
-
-      if (purpose === "dialog" && t.failedDeliveries.length > 0) {
-        return true;
-      }
-
-      if (
-        (purpose === "vision" || purpose === "audio") &&
-        t.triggerMessages
-          .flatMap((m) => m.assets)
-          .some(
-            (a) =>
-              a.status === "failed" &&
-              ((purpose === "vision" && a.kind === "image") ||
-                (purpose === "audio" && a.kind === "audio")),
-          )
-      ) {
-        return true;
-      }
-
-      return false;
-    });
+    traces = traces.filter(
+      (t) =>
+        (p === "subagent" &&
+          t.steps.some((s) => s.purpose.startsWith("subagent"))) ||
+        t.steps.some((s) => s.purpose === p) ||
+        t.failedJobs.some(
+          (j) =>
+            j.kind === p || (JOB_KIND_PURPOSES[j.kind]?.includes(p) ?? false),
+        ) ||
+        (p === "dialog" && t.failedDeliveries.length > 0) ||
+        ((p === "vision" || p === "audio") &&
+          t.triggerMessages.some((m) =>
+            m.assets.some(
+              (a) =>
+                a.status === "failed" &&
+                ((p === "vision" && a.kind === "image") ||
+                  (p === "audio" && a.kind === "audio")),
+            ),
+          )),
+    );
   }
 
   if (filter.search?.trim()) {
     const q = filter.search.trim().toLowerCase();
+    const has = (s?: string | null) => Boolean(s?.toLowerCase().includes(q));
 
-    traces = traces.filter((t) => {
-      const haystacks = [
-        t.chatTitle,
-        t.chatKey ?? "",
-        t.instruction ?? "",
-        t.outcome.label,
-        t.outcome.preview,
-        ...t.triggerMessages.flatMap((m) => [
-          m.senderName,
-          m.text,
-          ...m.assets.map((a) => a.error ?? ""),
-        ]),
-        ...t.replyMessages.map((m) => m.text),
-        ...t.failedJobs.flatMap((j) => [
-          j.label,
-          j.kind,
-          j.summary,
-          j.lastError,
-        ]),
-        ...t.failedDeliveries.flatMap((d) => [d.label, d.summary, d.error]),
-        ...t.steps.flatMap((s) => [
-          s.model,
-          s.error ?? "",
-          s.responseText ?? "",
-          ...s.toolCalls.map((tc) => tc.name),
-        ]),
-      ];
-
-      return haystacks.some((h) => h.toLowerCase().includes(q));
-    });
+    traces = traces.filter(
+      (t) =>
+        has(t.chatTitle) ||
+        has(t.chatKey) ||
+        has(t.instruction) ||
+        has(t.outcome.label) ||
+        has(t.outcome.preview) ||
+        t.triggerMessages.some(
+          (m) =>
+            has(m.senderName) ||
+            has(m.text) ||
+            m.assets.some((a) => has(a.error)),
+        ) ||
+        t.replyMessages.some((m) => has(m.text)) ||
+        t.failedJobs.some(
+          (j) =>
+            has(j.label) || has(j.kind) || has(j.summary) || has(j.lastError),
+        ) ||
+        t.failedDeliveries.some(
+          (d) => has(d.label) || has(d.summary) || has(d.error),
+        ) ||
+        t.steps.some(
+          (s) =>
+            has(s.model) ||
+            has(s.error) ||
+            has(s.responseText) ||
+            s.toolCalls.some((tc) => has(tc.name)),
+        ),
+    );
   }
 
   traces.sort((a, b) => b.endedAt - a.endedAt);
+  const sliced = traces.slice(0, limit);
 
   return {
     total: traces.length,
-    items: traces.slice(0, limit),
+    jobCounts,
+    items: filter.summary
+      ? sliced.map((t) => ({
+          ...t,
+          quotedMessages: [],
+          steps: t.steps.map((s) => ({
+            ...s,
+            requestPreview: null,
+            responseText: null,
+            toolCalls: [],
+          })),
+        }))
+      : sliced,
   };
 }
 
@@ -1189,9 +1169,8 @@ export async function summarizeMessageTraces(
   const idSet = new Set(ids);
   const [gateMap, linkedCalls] = await Promise.all([
     berry.store.gate.listByMessageIds(ids),
-    berry.store.usage.listLinkedToMessages(ids),
+    berry.store.usage.listForTrace({ messageIds: ids }),
   ]);
-
   const callStats = new Map<number, { count: number; errors: number }>();
 
   for (const call of linkedCalls) {
@@ -1211,23 +1190,24 @@ export async function summarizeMessageTraces(
     }
   }
 
-  const out = new Map<number, MessageTraceSummary>();
+  return new Map(
+    messages.map((msg) => {
+      const gate = gateMap.get(msg.id)?.at(-1) ?? null;
+      const stats = callStats.get(msg.id) ?? { count: 0, errors: 0 };
+      const hasAsset = (assetMap.get(msg.id) ?? []).some(
+        (a) => a.status !== "pending",
+      );
 
-  for (const msg of messages) {
-    const gates = gateMap.get(msg.id) ?? [];
-    const latestGate = gates.at(-1) ?? null;
-    const stats = callStats.get(msg.id) ?? { count: 0, errors: 0 };
-    const assets = assetMap.get(msg.id) ?? [];
-    const hasAssetTrace = assets.some((a) => a.status !== "pending");
-
-    out.set(msg.id, {
-      gateAction: latestGate?.action ?? null,
-      gateReason: latestGate?.reason ?? null,
-      aiCalls: stats.count,
-      aiErrors: stats.errors,
-      hasTrace: latestGate !== null || stats.count > 0 || hasAssetTrace,
-    });
-  }
-
-  return out;
+      return [
+        msg.id,
+        {
+          gateAction: gate?.action ?? null,
+          gateReason: gate?.reason ?? null,
+          aiCalls: stats.count,
+          aiErrors: stats.errors,
+          hasTrace: gate !== null || stats.count > 0 || hasAsset,
+        },
+      ];
+    }),
+  );
 }

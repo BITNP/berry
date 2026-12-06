@@ -5,46 +5,34 @@ import type { AccessRole } from "../identity/permissions.ts";
 import { resolveAccessRole } from "../identity/permissions.ts";
 import type { MediaProcessor } from "../media/processor.ts";
 import type { Store } from "../store/index.ts";
-import type { JobRecord, MessageRecord } from "../types.ts";
+import type { GateAction, JobRecord, MessageRecord } from "../types.ts";
 import { Logger } from "../utils/logger.ts";
-import type { SmallModelClassifier } from "./classifier.ts";
+import type { GateBotActivity, SmallModelClassifier } from "./classifier.ts";
 
-const RESET_COMMAND_RE = /^(?:#new#|\/new)$/i;
+const RESET_CMD_RE = /^(?:#new#|\/new)$/i;
 
-function isResetContextCommand(message: MessageRecord, botQQ: string): boolean {
-  if (message.segments.length > 0) {
-    const hasNonBotAt = message.segments.some((seg) => {
-      if (seg.type !== "at") {
-        return false;
-      }
-
-      const qq = String(seg.data.qq ?? "").trim();
-
-      return Boolean(qq && (!botQQ || qq !== botQQ));
-    });
-
-    if (hasNonBotAt) {
-      return false;
-    }
-
-    const hasUnsupportedSegment = message.segments.some(
-      (seg) => seg.type !== "text" && seg.type !== "at" && seg.type !== "reply",
-    );
-
-    if (hasUnsupportedSegment) {
-      return false;
-    }
-
-    const plainText = message.segments
-      .filter((seg) => seg.type === "text")
-      .map((seg) => String(seg.data.text ?? ""))
-      .join("")
-      .trim();
-
-    return RESET_COMMAND_RE.test(plainText);
+function isResetCommand(message: MessageRecord, botQQ: string): boolean {
+  if (message.segments.length === 0) {
+    return RESET_CMD_RE.test(message.text.trim());
   }
 
-  return RESET_COMMAND_RE.test(message.text.trim());
+  let plain = "";
+
+  for (const seg of message.segments) {
+    if (seg.type === "at") {
+      const qq = String(seg.data.qq ?? "").trim();
+
+      if (qq && (!botQQ || qq !== botQQ)) {
+        return false;
+      }
+    } else if (seg.type === "text") {
+      plain += String(seg.data.text ?? "");
+    } else if (seg.type !== "reply") {
+      return false;
+    }
+  }
+
+  return RESET_CMD_RE.test(plain.trim());
 }
 
 export class MessageGate {
@@ -75,7 +63,7 @@ export class MessageGate {
     this.#wake = wake;
   }
 
-  async #resolveSenderRole(
+  async #resolveRole(
     userId: string,
     settings: RuntimeSettings,
   ): Promise<AccessRole> {
@@ -96,6 +84,19 @@ export class MessageGate {
     });
   }
 
+  #recordL0(message: MessageRecord, action: GateAction, reason: string) {
+    return this.#store.gate.record({
+      chatKey: message.chatKey,
+      messageId: message.id,
+      action,
+      stage: "l0_rule",
+      confidence: 1,
+      reason,
+      model: "l0-rule",
+      durationMs: 0,
+    });
+  }
+
   public async ingest(message: MessageRecord): Promise<void> {
     if (message.isBot) {
       return;
@@ -112,61 +113,39 @@ export class MessageGate {
           ? settings.policy.groupDefaultMode
           : "smart_observe",
     });
-
-    const isDirectInvocation =
+    const isDirect =
       message.kind === "private" || message.mentionedBot || message.quotedBot;
 
     if (
       !chat.enabled ||
       (message.kind === "group" && chat.triggerMode === "off")
     ) {
-      if (isDirectInvocation) {
-        await this.#store.gate.record({
-          chatKey: message.chatKey,
-          messageId: message.id,
-          action: "ignore",
-          stage: "l0_rule",
-          confidence: 1,
-          reason: "该会话或群触发模式当前已关闭",
-          model: "l0-rule",
-          durationMs: 0,
-        });
+      if (isDirect) {
+        await this.#recordL0(message, "ignore", "该会话或群触发模式当前已关闭");
       }
 
       return;
     }
 
     let cachedRole: AccessRole | null = null;
-    const getSenderRole = async (): Promise<AccessRole> => {
-      cachedRole ??= await this.#resolveSenderRole(message.userId, settings);
-
-      return cachedRole;
-    };
+    const getRole = async (): Promise<AccessRole> =>
+      (cachedRole ??= await this.#resolveRole(message.userId, settings));
 
     if (
       message.kind === "private" &&
       settings.policy.privateAccessMode !== "all"
     ) {
-      const role = await getSenderRole();
-      const allowed =
-        settings.policy.privateAccessMode === "admins_only"
-          ? role === "admin"
-          : role !== "guest";
+      const role = await getRole();
+      const adminsOnly = settings.policy.privateAccessMode === "admins_only";
 
-      if (!allowed) {
-        await this.#store.gate.record({
-          chatKey: message.chatKey,
-          messageId: message.id,
-          action: "ignore",
-          stage: "l0_rule",
-          confidence: 1,
-          reason:
-            settings.policy.privateAccessMode === "admins_only"
-              ? "私聊门禁已设为仅管理员或网协管理层开放，已忽略私聊"
-              : "私聊门禁已设为仅管理员及网协在籍成员开放，已忽略外部人员私聊",
-          model: "l0-rule",
-          durationMs: 0,
-        });
+      if (adminsOnly ? role !== "admin" : role === "guest") {
+        await this.#recordL0(
+          message,
+          "ignore",
+          adminsOnly
+            ? "私聊门禁已设为仅管理员或网协管理层开放，已忽略私聊"
+            : "私聊门禁已设为仅管理员及网协在籍成员开放，已忽略外部人员私聊",
+        );
 
         return;
       }
@@ -181,93 +160,62 @@ export class MessageGate {
       return;
     }
 
-    if (
-      isDirectInvocation &&
-      isResetContextCommand(message, settings.bot.botQQ)
-    ) {
-      const role = await getSenderRole();
+    if (isDirect && isResetCommand(message, settings.bot.botQQ)) {
+      const admin = (await getRole()) === "admin";
 
-      if (role !== "admin") {
-        await this.#store.gate.record({
-          chatKey: message.chatKey,
-          messageId: message.id,
-          action: "ignore",
-          stage: "l0_rule",
-          confidence: 1,
-          reason: "非管理员尝试执行重置上下文指令，已拒绝",
-          model: "l0-rule",
-          durationMs: 0,
-        });
-        await this.#gateway.dispatchUnit(
+      if (admin) {
+        const maxId = await this.#store.messages.maxId();
+
+        await this.#store.conversations.reset(Math.max(message.id, maxId));
+      }
+
+      await Promise.all([
+        this.#recordL0(
+          message,
+          "ignore",
+          admin
+            ? "管理员执行全局上下文重置指令（#NEW# / /new）"
+            : "非管理员尝试执行重置上下文指令，已拒绝",
+        ),
+        this.#gateway.dispatchUnit(
           message.chatKey,
           {
             kind: "qq_reply",
-            text: "树莓娘当前使用全局统一上下文，仅管理员或网协管理层可开启新对话（#NEW# / /new）。",
+            text: admin
+              ? "已开启新的全局对话上下文，新的对话开始啦。"
+              : "树莓娘当前使用全局统一上下文，仅管理员或网协管理层可开启新对话（#NEW# / /new）。",
             quoteMessageId: message.onebotMessageId,
           },
           settings.bot.botQQ,
-        );
-
-        return;
-      }
-
-      const maxId = await this.#store.messages.maxId();
-
-      await this.#store.conversations.reset(Math.max(message.id, maxId));
-      await this.#store.gate.record({
-        chatKey: message.chatKey,
-        messageId: message.id,
-        action: "ignore",
-        stage: "l0_rule",
-        confidence: 1,
-        reason: "管理员执行全局上下文重置指令（#NEW# / /new）",
-        model: "l0-rule",
-        durationMs: 0,
-      });
-      await this.#gateway.dispatchUnit(
-        message.chatKey,
-        {
-          kind: "qq_reply",
-          text: "已开启新的全局对话上下文，新的对话开始啦。",
-          quoteMessageId: message.onebotMessageId,
-        },
-        settings.bot.botQQ,
-      );
+        ),
+      ]);
 
       return;
     }
 
-    const isPokeNotice = message.onebotMessageId.startsWith("poke:");
-
     if (
       settings.policy.adminBypassGate &&
-      isDirectInvocation &&
-      !isPokeNotice
+      isDirect &&
+      !message.onebotMessageId.startsWith("poke:") &&
+      (await getRole()) === "admin"
     ) {
-      const role = await getSenderRole();
+      await Promise.all([
+        this.#recordL0(
+          message,
+          "reply",
+          "管理员/管理层直连指令，跳过小模型分类",
+        ),
+        this.#enqueueInvoke([message], { [message.userId]: "admin" }),
+      ]);
+      this.#wake();
 
-      if (role === "admin") {
-        await this.#store.gate.record({
-          chatKey: message.chatKey,
-          messageId: message.id,
-          action: "reply",
-          stage: "l0_rule",
-          confidence: 1,
-          reason: "管理员/管理层直连指令，跳过小模型分类",
-          model: "l0-rule",
-          durationMs: 0,
-        });
-        await this.#enqueueInvoke([message], { [message.userId]: role });
-        this.#wake();
-
-        return;
-      }
+      return;
     }
 
     await this.#store.jobs.coalesceGateBatch(
       message.chatKey,
       message.id,
-      isDirectInvocation
+      isDirect
         ? message.receivedAt
         : message.receivedAt + settings.gateModel.batchWindowMs,
     );
@@ -276,176 +224,198 @@ export class MessageGate {
 
   public async processBatch(job: JobRecord<"gate_batch">): Promise<void> {
     const settings = this.#getSettings();
-    const chat = await this.#store.chats.get(job.payload.chatKey);
+    const [chat, rawCandidates, head] = await Promise.all([
+      this.#store.chats.get(job.payload.chatKey),
+      this.#store.messages.getByIds(job.payload.messageIds),
+      this.#store.conversations.head(),
+    ]);
 
     if (!chat?.enabled) {
       return;
     }
 
-    const candidates = (
-      await this.#store.messages.getByIds(job.payload.messageIds)
-    ).filter((item) => item.recalledAt === null && !item.isBot);
-
-    if (candidates.length === 0) {
-      return;
-    }
-
-    const conversation = await this.#store.conversations.open();
-    const activeCandidates = candidates.filter(
-      (item) => item.id > conversation.afterMessageId,
+    const active = rawCandidates.filter(
+      (m) => m.recalledAt === null && !m.isBot && m.id > head.afterMessageId,
     );
 
-    if (activeCandidates.length === 0) {
+    if (active.length === 0) {
       return;
     }
 
-    const activeCandidateIds = new Set(activeCandidates.map((m) => m.id));
+    const activeIds = new Set(active.map((m) => m.id));
+    const userIds = [...new Set(active.map((m) => m.userId))];
+    const ctxLimit = settings.gateModel.contextMessages;
 
-    if (settings.gateModel.contextMessages > 0) {
-      await this.#gateway.warmChatHistory(
-        chat.kind,
-        chat.chatId,
-        Math.max(50, settings.gateModel.contextMessages * 4),
-      );
-    }
-
-    const recentContext =
-      settings.gateModel.contextMessages > 0
-        ? (
-            await this.#store.messages.recent(
-              chat.chatKey,
-              settings.gateModel.contextMessages + activeCandidateIds.size,
-              {
-                afterId: conversation.afterMessageId,
-              },
-            )
-          )
-            .filter((item) => !activeCandidateIds.has(item.id))
-            .slice(-settings.gateModel.contextMessages)
-        : [];
-
-    const memIndex = await this.#store.memories.index(chat.chatKey);
-    const userMems: Record<string, { key: string; summary: string }[]> = {};
-    const senderRoles: Record<string, AccessRole> = {};
-
-    for (const userId of new Set(activeCandidates.map((m) => m.userId))) {
-      userMems[userId] = (
-        await this.#store.memories.index(chat.chatKey, userId)
-      ).user;
-      senderRoles[userId] = await this.#resolveSenderRole(userId, settings);
-    }
-
-    const botActivity =
-      chat.kind === "group"
-        ? await (async () => {
-            const windowMinutes = settings.gateModel.cooldownWindowMinutes;
-            const softLimit = settings.gateModel.proactiveSoftLimit;
-            const stats = await this.#store.gate.recentReplyStats(
-              chat.chatKey,
-              windowMinutes * 60_000,
-            );
-
-            return {
-              windowMinutes,
-              proactiveReplies: stats.proactiveReplies,
-              totalReplies: stats.totalReplies,
-              softLimit,
-              cooldownActive:
-                softLimit > 0 && stats.proactiveReplies >= softLimit,
-              secondsSinceLastReply:
-                stats.lastReplyAt === null
-                  ? null
-                  : Math.max(
-                      0,
-                      Math.round((Date.now() - stats.lastReplyAt) / 1000),
-                    ),
-            };
-          })()
-        : undefined;
-
+    const [recentContext, memIndex, rolePairs, botActivity] = await Promise.all(
+      [
+        ctxLimit > 0
+          ? this.#loadRecent(chat, ctxLimit, head.afterMessageId, activeIds)
+          : Promise.resolve([]),
+        this.#store.memories.index(chat.chatKey, userIds),
+        Promise.all(
+          userIds.map(
+            async (u) => [u, await this.#resolveRole(u, settings)] as const,
+          ),
+        ),
+        chat.kind === "group"
+          ? this.#loadBotActivity(chat.chatKey, settings)
+          : Promise.resolve(undefined),
+        this.#media.waitForMessages(active.map((m) => m.id)),
+      ],
+    );
+    const senderRoles = Object.fromEntries(rolePairs) as Record<
+      string,
+      AccessRole
+    >;
+    const textMap = await this.#media.enrichMessagesText(chat.chatKey, [
+      ...active,
+      ...recentContext,
+    ]);
     const { results, model, durationMs } = await this.#classifier.classifyBatch(
       settings,
       chat,
-      await this.#enrichCandidates(chat.chatKey, activeCandidates),
-      await this.#enrichContextLines(chat.chatKey, recentContext),
-      { global: memIndex.global, chat: memIndex.chat, users: userMems },
+      active.map((m) => ({ ...m, text: textMap.get(m.id) ?? m.text })),
+      recentContext.map((m) => ({
+        id: m.id,
+        userId: m.userId,
+        senderName: m.senderName,
+        text: textMap.get(m.id) ?? m.text,
+        isBot: m.isBot,
+        sentAt: m.sentAt,
+      })),
+      { global: memIndex.global, chat: memIndex.chat, users: memIndex.users },
       senderRoles,
       { jobId: job.id, botActivity },
     );
 
+    const byId = new Map(active.map((m) => [m.id, m]));
     const replyMessages: MessageRecord[] = [];
-    const byId = new Map(activeCandidates.map((m) => [m.id, m]));
-
-    for (const decision of results) {
-      const msg = byId.get(decision.messageId)!;
-      const effectiveAction =
-        decision.action === "memory" && senderRoles[msg.userId] !== "admin"
+    const memoryIds: number[] = [];
+    const records = results.map((d) => {
+      const msg = byId.get(d.messageId)!;
+      const action =
+        d.action === "memory" && senderRoles[msg.userId] !== "admin"
           ? "ignore"
-          : decision.action;
+          : d.action;
 
-      await this.#store.gate.record({
+      if (action === "reply") {
+        replyMessages.push(msg);
+      } else if (action === "memory") {
+        memoryIds.push(msg.id);
+      }
+
+      return {
         chatKey: chat.chatKey,
-        messageId: decision.messageId,
-        action: effectiveAction,
-        stage: "l1_classifier",
-        confidence: decision.confidence,
+        messageId: d.messageId,
+        action,
+        stage: "l1_classifier" as const,
+        confidence: d.confidence,
         reason:
-          effectiveAction === decision.action
-            ? decision.reason
-            : `${decision.reason}（非管理员不触发静默记忆写入，已忽略）`,
+          action === d.action
+            ? d.reason
+            : `${d.reason}（非管理员不触发静默记忆写入，已忽略）`,
         model,
         durationMs,
-      });
+      };
+    });
 
-      if (effectiveAction === "reply") {
-        replyMessages.push(msg);
-      } else if (effectiveAction === "memory") {
-        await this.#store.jobs.enqueue(
+    await Promise.all([
+      this.#store.gate.recordBatch(records),
+      ...memoryIds.map((id) =>
+        this.#store.jobs.enqueue(
           "memory_update",
-          `memory:${chat.chatKey}:${msg.id}`,
+          `memory:${chat.chatKey}:${id}`,
           chat.chatKey,
-          { chatKey: chat.chatKey, messageId: msg.id },
-        );
-      }
-    }
+          { chatKey: chat.chatKey, messageId: id },
+        ),
+      ),
+    ]);
 
     if (replyMessages.length > 0) {
       await this.#enqueueInvoke(replyMessages, senderRoles);
+      this.#wake();
+    } else if (memoryIds.length > 0) {
       this.#wake();
     }
 
     this.#logger.info("Gate batch processed", {
       chatKey: chat.chatKey,
-      candidates: activeCandidates.length,
+      candidates: active.length,
       replies: replyMessages.length,
       durationMs,
     });
+  }
+
+  async #loadRecent(
+    chat: Pick<MessageRecord, "chatKey" | "kind" | "chatId">,
+    ctxLimit: number,
+    afterId: number,
+    activeIds: ReadonlySet<number>,
+  ): Promise<MessageRecord[]> {
+    let rows = await this.#store.messages.recent(
+      chat.chatKey,
+      ctxLimit + activeIds.size,
+      { afterId },
+    );
+
+    if (rows.length < ctxLimit && this.#gateway.configured) {
+      await this.#gateway.warmChatHistory(
+        chat.kind,
+        chat.chatId,
+        Math.max(50, ctxLimit * 4),
+      );
+      rows = await this.#store.messages.recent(
+        chat.chatKey,
+        ctxLimit + activeIds.size,
+        { afterId },
+      );
+    }
+
+    return rows.filter((m) => !activeIds.has(m.id)).slice(-ctxLimit);
+  }
+
+  async #loadBotActivity(
+    chatKey: string,
+    settings: RuntimeSettings,
+  ): Promise<GateBotActivity> {
+    const windowMinutes = settings.gateModel.cooldownWindowMinutes;
+    const softLimit = settings.gateModel.proactiveSoftLimit;
+    const stats = await this.#store.gate.recentReplyStats(
+      chatKey,
+      windowMinutes * 60_000,
+    );
+
+    return {
+      windowMinutes,
+      proactiveReplies: stats.proactiveReplies,
+      totalReplies: stats.totalReplies,
+      softLimit,
+      cooldownActive: softLimit > 0 && stats.proactiveReplies >= softLimit,
+      secondsSinceLastReply:
+        stats.lastReplyAt === null
+          ? null
+          : Math.max(0, Math.round((Date.now() - stats.lastReplyAt) / 1000)),
+    };
   }
 
   async #enqueueInvoke(
     messages: MessageRecord[],
     senderRoles: Record<string, AccessRole>,
   ): Promise<void> {
-    // Coalesce rapid replies by privilege tier (admin / member / guest) so alternating
-    // multi-speaker chatter batches into one LLM turn without privilege or Tape leakage.
     const byRole = new Map<AccessRole, MessageRecord[]>();
 
     for (const msg of messages) {
       const role = senderRoles[msg.userId] ?? "guest";
-      const bucket = byRole.get(role);
+      const list = byRole.get(role) ?? [];
 
-      if (bucket) {
-        bucket.push(msg);
-      } else {
-        byRole.set(role, [msg]);
-      }
+      list.push(msg);
+      byRole.set(role, list);
     }
 
     for (const [accessRole, group] of byRole.entries()) {
       const first = group[0]!;
       const last = group.at(-1)!;
-      const distinctSenders = new Set(group.map((m) => m.userId));
-      const singleSender = distinctSenders.size === 1;
+      const single = new Set(group.map((m) => m.userId)).size === 1;
 
       await this.#store.jobs.coalesceInvoke({
         source: "qq_batch",
@@ -454,42 +424,10 @@ export class MessageGate {
         chatId: first.chatId,
         triggerMessageIds: group.map((m) => m.id),
         accessRole,
-        ...(singleSender
+        ...(single
           ? { senderId: last.userId, senderName: last.senderName }
           : {}),
       });
     }
-  }
-
-  async #enrichCandidates(
-    chatKey: MessageRecord["chatKey"],
-    candidates: MessageRecord[],
-  ): Promise<MessageRecord[]> {
-    await this.#media.waitForMessages(candidates.map((m) => m.id));
-    const textMap = await this.#media.enrichMessagesText(chatKey, candidates);
-
-    return candidates.map((m) => ({
-      ...m,
-      text: textMap.get(m.id) ?? m.text,
-    }));
-  }
-
-  async #enrichContextLines(
-    chatKey: MessageRecord["chatKey"],
-    recentContext: MessageRecord[],
-  ) {
-    const textMap = await this.#media.enrichMessagesText(
-      chatKey,
-      recentContext,
-    );
-
-    return recentContext.map((m) => ({
-      id: m.id,
-      userId: m.userId,
-      senderName: m.senderName,
-      text: textMap.get(m.id) ?? m.text,
-      isBot: m.isBot,
-      sentAt: m.sentAt,
-    }));
   }
 }

@@ -1,14 +1,10 @@
 import { Type } from "typebox";
 
 import type { RuntimeSettings } from "../config/settings.ts";
-import { resolveThinkingEffort } from "../config/settings.ts";
 import type { Store } from "../store/index.ts";
 import { Logger } from "../utils/logger.ts";
 import { errorMessage } from "../utils/time.ts";
-import { runChatToolLoop } from "./loop.ts";
-
-const COMPACTION_MAX_MESSAGES = 100;
-const COMPACTION_KEEP_RECENT_TURNS = 12;
+import { completeJson } from "./llm.ts";
 
 const compactionOutputSchema = Type.Object(
   {
@@ -29,6 +25,10 @@ export class ConversationCompactor {
     this.#store = store;
   }
 
+  public schedule(settings: RuntimeSettings, lastPromptTokens: number): void {
+    void this.maybeCompact(settings, lastPromptTokens);
+  }
+
   public async maybeCompact(
     settings: RuntimeSettings,
     lastPromptTokens: number,
@@ -42,32 +42,26 @@ export class ConversationCompactor {
     try {
       const conversation = await this.#store.conversations.get();
 
-      if (!conversation || conversation.entries.length === 0) {
+      if (!conversation?.entries.length) {
         return;
       }
 
       const msgEntries = conversation.entries.filter(
-        (entry) => entry.kind === "message",
+        (e) => e.kind === "message",
       );
       const budget =
         settings.mainModel.contextTokens -
         settings.mainModel.maxOutputTokens -
         4096;
       const overTokenBudget = lastPromptTokens >= budget * 0.75;
-      const overMessageLimit = msgEntries.length >= COMPACTION_MAX_MESSAGES;
 
-      if (!overTokenBudget && !overMessageLimit) {
+      if (!overTokenBudget && msgEntries.length < 100) {
         return;
       }
 
-      // Split along clean user-turn boundaries without heuristic token estimation.
-      const userIndices: number[] = [];
-
-      for (const [i, msgEntry] of msgEntries.entries()) {
-        if (msgEntry.role === "user") {
-          userIndices.push(i);
-        }
-      }
+      const userIndices = msgEntries.flatMap((e, i) =>
+        e.role === "user" ? [i] : [],
+      );
 
       if (userIndices.length <= 1) {
         return;
@@ -77,71 +71,62 @@ export class ConversationCompactor {
         ? Math.max(
             1,
             Math.min(
-              COMPACTION_KEEP_RECENT_TURNS,
+              12,
               Math.floor(
                 (userIndices.length * 0.3 * budget) / lastPromptTokens,
               ),
             ),
           )
-        : Math.min(COMPACTION_KEEP_RECENT_TURNS, userIndices.length - 1);
-      const turnCursor = Math.max(1, userIndices.length - keepTurns);
-      const splitIndex = userIndices[turnCursor]!;
-      const archivedEntries = msgEntries.slice(0, splitIndex);
-      const cutoffEntryId = archivedEntries.at(-1)?.id;
+        : Math.min(12, userIndices.length - 1);
+      const archived = msgEntries.slice(
+        0,
+        userIndices[Math.max(1, userIndices.length - keepTurns)],
+      );
+      const cutoffEntryId = archived.at(-1)?.id;
 
       if (!cutoffEntryId) {
         return;
       }
 
-      const res = await runChatToolLoop({
-        purpose: "compaction",
-        chatKey: null,
+      const value = await completeJson({
         settings,
         store: this.#store,
+        purpose: "compaction",
+        schema: compactionOutputSchema,
         systemPrompt:
-          '你是会话历史压缩器。将已有结构化交接摘要（previousHandoff）和即将归档的 Tape 条目整理为紧凑中文结构化交接契约（Handoff），作为后续推理的索引提示（原始条目永久保留在 Tape 中可按 ID 回查）。只输出 JSON：{"summary":"一句话或几句总览","confirmedFacts":["已确认事实或结论"],"openTasks":["未完成任务或编号"],"pendingFollowups":["待跟进事项"]}',
-        history: [],
+          '你是会话历史压缩器。将已有交接摘要（previousHandoff）和即将归档的 Tape 条目整理为紧凑中文结构化交接契约（Handoff）。只输出 JSON：{"summary":"总览","confirmedFacts":["已确认事实"],"openTasks":["未完成任务"],"pendingFollowups":["待跟进事项"]}',
         userContent: JSON.stringify({
           previousHandoff: conversation.handoff,
-          archivedEntries: archivedEntries.map((entry) => ({
-            entryId: entry.id,
-            chatKey: entry.chatKey,
-            role: entry.role,
-            message: entry.message,
+          archivedEntries: archived.map((e) => ({
+            entryId: e.id,
+            chatKey: e.chatKey,
+            role: e.role,
+            message: e.message,
           })),
         }),
-        tools: [],
-        maxRounds: 3,
-        outputSchema: compactionOutputSchema,
-        thinkingEffort: resolveThinkingEffort(settings, "compaction"),
       });
-
-      const summary = res.structured.summary.trim();
+      const summary = value.summary.trim();
 
       if (!summary) {
         throw new Error("必须返回非空字符串 summary");
       }
 
-      const handoff = {
-        summary,
-        confirmedFacts: (res.structured.confirmedFacts ?? []).filter(Boolean),
-        openTasks: (res.structured.openTasks ?? []).filter(Boolean),
-        pendingFollowups: (res.structured.pendingFollowups ?? []).filter(
-          Boolean,
-        ),
-        sourceEntryIds: archivedEntries.map((entry) => entry.id),
-      };
       const anchor = await this.#store.conversations.appendCompactAnchor(
         conversation.sessionId,
         cutoffEntryId,
-        handoff,
+        {
+          summary,
+          confirmedFacts: (value.confirmedFacts ?? []).filter(Boolean),
+          openTasks: (value.openTasks ?? []).filter(Boolean),
+          pendingFollowups: (value.pendingFollowups ?? []).filter(Boolean),
+          sourceEntryIds: archived.map((e) => e.id),
+        },
       );
 
       if (anchor) {
-        this.#logger.info("Conversation compacted via append-only anchor", {
+        this.#logger.info("Conversation compacted", {
           anchorEntryId: anchor.id,
-          cutoffEntryId,
-          consumedEntries: archivedEntries.length,
+          consumedEntries: archived.length,
           lastPromptTokens,
         });
       }

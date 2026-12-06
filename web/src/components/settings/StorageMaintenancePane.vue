@@ -66,7 +66,6 @@ export interface StorageSummary {
 
 interface PurgeResult {
   olderThanDays: number;
-  scopes: PurgeScope[];
   deletedMessages: number;
   deletedDecisions: number;
   deletedJobs: number;
@@ -75,20 +74,14 @@ interface PurgeResult {
   deletedExpiredMemories: number;
   trimmedLlmUsage: number;
   deletedTapeEntries: number;
-  dbFreedBytes: number;
   freedBytes: number;
 }
 
 const emit = defineEmits<{ purged: [] }>();
-
-const props = defineProps<{
-  storage: StorageSummary | null;
-}>();
-
+const props = defineProps<{ storage: StorageSummary | null }>();
 const policy = defineModel<StoragePolicyForm>("policy", { required: true });
 
 const message = useMessage();
-
 const purgingScope = ref<PurgeScope | null>(null);
 const compacting = ref(false);
 const lastPurge = ref<PurgeResult | null>(null);
@@ -113,65 +106,83 @@ watch(
   },
 );
 
-function formatStat(count: number, bytes?: number): string {
-  const countText = count.toLocaleString();
+const fmtStat = (count: number, bytes?: number) =>
+  bytes && bytes > 0
+    ? `${count.toLocaleString()} 条 · ${formatBytes(bytes)}`
+    : `${count.toLocaleString()} 条`;
 
-  return bytes && bytes > 0
-    ? `${countText} 条 · ${formatBytes(bytes)}`
-    : `${countText} 条`;
-}
+const scopeRows = computed(() => {
+  const s = props.storage;
 
-const runtimeLogCount = computed(() => {
-  const t = props.storage?.tables;
+  if (!s) {
+    return [];
+  }
 
-  return t ? t.gateDecisions + t.jobs + t.deliveries : 0;
-});
+  const t = s.tables;
+  const b = s.tableBytes;
 
-const runtimeLogBytes = computed(() => {
-  const b = props.storage?.tableBytes;
-
-  return b ? b.gateDecisions + b.jobs + b.deliveries : 0;
-});
-
-const messageTotalBytes = computed(() => {
-  const b = props.storage?.tableBytes;
-
-  return b ? b.messages + b.messageAssets : 0;
+  return [
+    {
+      scope: "llm_traces" as PurgeScope,
+      title: "AI 调用记录",
+      stat: fmtStat(t.llmUsage, b?.llmUsage),
+      desc: "清空超期的请求/回复及工具报文，完整保留每日 Token 统计。",
+      policyKey: "llmTracesRetentionDays" as const,
+      confirm: (days: number) =>
+        `清空超过 ${days} 天的 AI 调用报文并压缩数据库（保留 Token 统计）？`,
+      destructive: false,
+    },
+    {
+      scope: "archived_tape" as PurgeScope,
+      title: "归档对话记录带",
+      stat: fmtStat(t.tapeEntries, b?.tapeEntries),
+      desc: "删除超期子代理侧轨及锚点之前的旧上下文，不碰活跃对话。",
+      policyKey: "archivedTapeRetentionDays" as const,
+      confirm: (days: number) =>
+        `删除超过 ${days} 天的归档记录带并压缩数据库（不碰活跃对话）？`,
+      destructive: false,
+    },
+    {
+      scope: "runtime_logs" as PurgeScope,
+      title: "分流 / 任务 / 投递日志",
+      stat: fmtStat(
+        t.gateDecisions + t.jobs + t.deliveries,
+        b ? b.gateDecisions + b.jobs + b.deliveries : 0,
+      ),
+      desc: `分流 ${t.gateDecisions.toLocaleString()} · 任务 ${t.jobs.toLocaleString()} · 投递 ${t.deliveries.toLocaleString()} 及过期记忆。`,
+      policyKey: "runtimeLogsRetentionDays" as const,
+      confirm: (days: number) =>
+        `删除超过 ${days} 天的分流/任务/投递日志及过期记忆？`,
+      destructive: false,
+    },
+    {
+      scope: "messages" as PurgeScope,
+      title: "本地聊天消息及媒体",
+      stat: fmtStat(t.messages, b ? b.messages + b.messageAssets : 0),
+      desc: `默认永久保留，绝不自动清理；手动清理仍保护记忆引用、活跃任务及表情包（含 ${t.messageAssets.toLocaleString()} 条媒体索引）。`,
+      policyKey: null,
+      confirm: (days: number) =>
+        `确定删除超过 ${days} 天的本地聊天消息及孤立媒体缓存？`,
+      destructive: true,
+    },
+  ];
 });
 
 function summarizePurge(res: PurgeResult): string {
-  const parts: string[] = [];
-
-  if (res.trimmedLlmUsage > 0) {
-    parts.push(`裁剪 ${res.trimmedLlmUsage} 条 AI 调用报文`);
-  }
-
-  if (res.deletedTapeEntries > 0) {
-    parts.push(`删除 ${res.deletedTapeEntries} 条归档记录带`);
-  }
-
-  const logTotal =
+  const parts = [
+    res.trimmedLlmUsage && `裁剪 ${res.trimmedLlmUsage} 条 AI 报文`,
+    res.deletedTapeEntries && `删除 ${res.deletedTapeEntries} 条归档带`,
     res.deletedDecisions +
-    res.deletedJobs +
-    res.deletedDeliveries +
-    res.deletedExpiredMemories;
+      res.deletedJobs +
+      res.deletedDeliveries +
+      res.deletedExpiredMemories >
+      0 &&
+      `删除 ${res.deletedDecisions} 分流/${res.deletedJobs} 任务/${res.deletedDeliveries} 投递`,
+    (res.deletedMessages || res.deletedAssetRows) &&
+      `删除 ${res.deletedMessages} 消息/${res.deletedAssetRows} 媒体索引`,
+  ].filter(Boolean);
 
-  if (logTotal > 0) {
-    parts.push(
-      `删除 ${res.deletedDecisions} 条分流、${res.deletedJobs} 条任务、${res.deletedDeliveries} 条投递`,
-    );
-  }
-
-  if (res.deletedMessages > 0 || res.deletedAssetRows > 0) {
-    parts.push(
-      `删除 ${res.deletedMessages} 条聊天消息、${res.deletedAssetRows} 条媒体索引`,
-    );
-  }
-
-  const detail =
-    parts.length > 0 ? parts.join("；") : "没有超过保留期的可清理记录";
-
-  return `${detail}；释放磁盘 ${formatBytes(res.freedBytes)}`;
+  return `${parts.join("；") || "无超期记录"}；释放 ${formatBytes(res.freedBytes)}`;
 }
 
 async function handlePurge(scope: PurgeScope) {
@@ -219,7 +230,7 @@ async function handleCompact() {
 </script>
 
 <template>
-  <div v-if="storage" class="storage-stack">
+  <div v-if="storage" class="stack-md">
     <NCard size="small" title="存储概览">
       <template #header-extra>
         <NButton
@@ -244,26 +255,22 @@ async function handleCompact() {
           </NText>
         </NDescriptionsItem>
         <NDescriptionsItem label="媒体缓存">
-          {{ storage.assetsFiles }} 个文件 /
+          {{ storage.assetsFiles }} 文件 /
           {{ formatBytes(storage.assetsBytes) }}
         </NDescriptionsItem>
         <NDescriptionsItem label="头像缓存">
-          {{ storage.avatarsFiles }} 个文件 /
+          {{ storage.avatarsFiles }} 文件 /
           {{ formatBytes(storage.avatarsBytes) }}
         </NDescriptionsItem>
         <NDescriptionsItem label="结构化记忆">
-          {{
-            formatStat(storage.tables.memories, storage.tableBytes?.memories)
-          }}
+          {{ fmtStat(storage.tables.memories, storage.tableBytes?.memories) }}
         </NDescriptionsItem>
         <NDescriptionsItem label="定时任务">
-          {{
-            formatStat(storage.tables.schedules, storage.tableBytes?.schedules)
-          }}
+          {{ fmtStat(storage.tables.schedules, storage.tableBytes?.schedules) }}
         </NDescriptionsItem>
         <NDescriptionsItem label="公会审计">
           {{
-            formatStat(
+            fmtStat(
               storage.tables.guildAuditLogs,
               storage.tableBytes?.guildAuditLogs,
             )
@@ -275,249 +282,72 @@ async function handleCompact() {
     <NCard size="small" title="分类清理与保留策略">
       <template #header-extra>
         <NSpace align="center" :size="8">
-          <NText class="auto-purge-label" depth="2">
-            每日自动清理运行期数据（不碰本地消息）
-          </NText>
+          <NText class="sub-note" depth="2">每日自动清理运行期数据</NText>
           <NSwitch v-model:value="policy.autoPurgeEnabled" size="small" />
         </NSpace>
       </template>
 
       <div class="scope-list">
-        <div class="scope-row">
+        <div
+          v-for="row in scopeRows"
+          :key="row.scope"
+          class="scope-row"
+          :class="{ protected: row.destructive }"
+        >
           <div class="scope-info">
             <div class="scope-title">
-              <span>AI 调用记录</span>
-              <NText class="tabular" depth="3">
-                {{
-                  formatStat(
-                    storage.tables.llmUsage,
-                    storage.tableBytes?.llmUsage,
-                  )
-                }}
-              </NText>
+              <span>{{ row.title }}</span>
+              <NText class="tabular sub-note" depth="3">{{ row.stat }}</NText>
             </div>
-            <NText class="scope-desc" depth="3">
-              清空超期的请求预览、回复原文及工具调用报文；完整保留每日 Token
-              和次数统计。
-            </NText>
+            <NText class="sub-note" depth="3">{{ row.desc }}</NText>
           </div>
 
-          <div class="scope-policy">
-            <NText depth="3">自动保留</NText>
-            <NInputNumber
-              v-model:value="policy.llmTracesRetentionDays"
-              class="w-84"
-              :disabled="!policy.autoPurgeEnabled"
-              :max="365"
-              :min="1"
-              size="small"
-            />
-            <NText depth="3">天</NText>
-          </div>
-
-          <div class="scope-action">
-            <NInputNumber
-              v-model:value="manualDays.llm_traces"
-              class="w-84"
-              :max="3650"
-              :min="1"
-              size="small"
-            />
-            <NText depth="3">天前</NText>
-            <NPopconfirm @positive-click="handlePurge('llm_traces')">
-              <template #trigger>
-                <NButton
-                  :loading="purgingScope === 'llm_traces'"
-                  secondary
-                  size="small"
-                  type="warning"
-                >
-                  <template #icon>
-                    <Trash2 :size="13" />
-                  </template>
-                  清理
-                </NButton>
-              </template>
-              清空超过 {{ manualDays.llm_traces }} 天的 AI
-              调用报文并压缩数据库（保留 Token 统计，不删聊天消息）？
-            </NPopconfirm>
-          </div>
-        </div>
-
-        <div class="scope-row">
-          <div class="scope-info">
-            <div class="scope-title">
-              <span>归档对话记录带</span>
-              <NText class="tabular" depth="3">
-                {{
-                  formatStat(
-                    storage.tables.tapeEntries,
-                    storage.tableBytes?.tapeEntries,
-                  )
-                }}
-              </NText>
-            </div>
-            <NText class="scope-desc" depth="3">
-              删除超期子代理侧轨及当前锚点之前的旧全局上下文；不碰活跃对话。
-            </NText>
-          </div>
-
-          <div class="scope-policy">
-            <NText depth="3">自动保留</NText>
-            <NInputNumber
-              v-model:value="policy.archivedTapeRetentionDays"
-              class="w-84"
-              :disabled="!policy.autoPurgeEnabled"
-              :max="365"
-              :min="1"
-              size="small"
-            />
-            <NText depth="3">天</NText>
-          </div>
-
-          <div class="scope-action">
-            <NInputNumber
-              v-model:value="manualDays.archived_tape"
-              class="w-84"
-              :max="3650"
-              :min="1"
-              size="small"
-            />
-            <NText depth="3">天前</NText>
-            <NPopconfirm @positive-click="handlePurge('archived_tape')">
-              <template #trigger>
-                <NButton
-                  :loading="purgingScope === 'archived_tape'"
-                  secondary
-                  size="small"
-                  type="warning"
-                >
-                  <template #icon>
-                    <Trash2 :size="13" />
-                  </template>
-                  清理
-                </NButton>
-              </template>
-              删除超过 {{ manualDays.archived_tape }}
-              天的子代理侧轨及已归档旧上下文并压缩数据库（不碰活跃对话和聊天消息）？
-            </NPopconfirm>
-          </div>
-        </div>
-
-        <div class="scope-row">
-          <div class="scope-info">
-            <div class="scope-title">
-              <span>分流 / 任务 / 投递日志</span>
-              <NText class="tabular" depth="3">
-                {{ formatStat(runtimeLogCount, runtimeLogBytes) }}
-              </NText>
-            </div>
-            <NText class="scope-desc" depth="3">
-              删除超期分流决策（{{
-                storage.tables.gateDecisions.toLocaleString()
-              }}）、已完成任务（{{
-                storage.tables.jobs.toLocaleString()
-              }}）、已结束投递（{{
-                storage.tables.deliveries.toLocaleString()
-              }}）及过期记忆。
-            </NText>
-          </div>
-
-          <div class="scope-policy">
-            <NText depth="3">自动保留</NText>
-            <NInputNumber
-              v-model:value="policy.runtimeLogsRetentionDays"
-              class="w-84"
-              :disabled="!policy.autoPurgeEnabled"
-              :max="365"
-              :min="1"
-              size="small"
-            />
-            <NText depth="3">天</NText>
-          </div>
-
-          <div class="scope-action">
-            <NInputNumber
-              v-model:value="manualDays.runtime_logs"
-              class="w-84"
-              :max="3650"
-              :min="1"
-              size="small"
-            />
-            <NText depth="3">天前</NText>
-            <NPopconfirm @positive-click="handlePurge('runtime_logs')">
-              <template #trigger>
-                <NButton
-                  :loading="purgingScope === 'runtime_logs'"
-                  secondary
-                  size="small"
-                  type="warning"
-                >
-                  <template #icon>
-                    <Trash2 :size="13" />
-                  </template>
-                  清理
-                </NButton>
-              </template>
-              删除超过 {{ manualDays.runtime_logs }}
-              天的分流决策、已完成任务、已结束投递及过期记忆并压缩数据库（不删聊天消息）？
-            </NPopconfirm>
-          </div>
-        </div>
-
-        <div class="scope-row scope-row-protected">
-          <div class="scope-info">
-            <div class="scope-title">
-              <span>本地聊天消息及关联媒体</span>
-              <NText class="tabular" depth="3">
-                {{ formatStat(storage.tables.messages, messageTotalBytes) }}
-              </NText>
-            </div>
-            <NText class="scope-desc" depth="3">
-              默认永久保留，绝不自动清理；手动清理时仍会自动保护长期记忆引用的消息、活跃任务及表情包库文件（含
-              {{ storage.tables.messageAssets.toLocaleString() }} 条媒体索引）。
-            </NText>
-          </div>
-
-          <div class="scope-policy">
-            <NTag :bordered="false" size="small" type="success">
+          <div class="scope-ctrl">
+            <template v-if="row.policyKey">
+              <NText depth="3">自动保留</NText>
+              <NInputNumber
+                v-model:value="policy[row.policyKey]"
+                class="w-84"
+                :disabled="!policy.autoPurgeEnabled"
+                :max="365"
+                :min="1"
+                size="small"
+              />
+              <NText depth="3">天</NText>
+            </template>
+            <NTag v-else :bordered="false" size="small" type="success">
               不自动清理
             </NTag>
           </div>
 
-          <div class="scope-action">
+          <div class="scope-ctrl">
             <NInputNumber
-              v-model:value="manualDays.messages"
+              v-model:value="manualDays[row.scope]"
               class="w-84"
               :max="3650"
               :min="1"
               size="small"
             />
             <NText depth="3">天前</NText>
-            <NPopconfirm @positive-click="handlePurge('messages')">
+            <NPopconfirm @positive-click="handlePurge(row.scope)">
               <template #trigger>
                 <NButton
-                  :loading="purgingScope === 'messages'"
+                  :loading="purgingScope === row.scope"
                   secondary
                   size="small"
-                  type="error"
+                  :type="row.destructive ? 'error' : 'warning'"
                 >
                   <template #icon>
                     <Trash2 :size="13" />
                   </template>
-                  手动清理
+                  {{ row.destructive ? "手动清理" : "清理" }}
                 </NButton>
               </template>
-              确定手动删除超过 {{ manualDays.messages }}
-              天的本地聊天消息、关联媒体索引及孤立缓存文件？长期记忆引用的消息和表情包库文件会自动保留。
+              {{ row.confirm(manualDays[row.scope]) }}
             </NPopconfirm>
           </div>
         </div>
       </div>
-
-      <NText class="save-hint" depth="3">
-        修改上方「每日自动清理」开关或自动保留天数后，请点击页面右上角「保存设置」生效；右侧「清理」按钮立即执行。
-      </NText>
 
       <NAlert v-if="lastPurge" class="mt-md" type="success">
         本次清理（保留最近 {{ lastPurge.olderThanDays }} 天）：{{
@@ -529,12 +359,6 @@ async function handleCompact() {
 </template>
 
 <style scoped>
-.storage-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
 .scope-list {
   display: flex;
   flex-direction: column;
@@ -556,7 +380,7 @@ async function handleCompact() {
   border-bottom: none;
 }
 
-.scope-row-protected {
+.scope-row.protected {
   background: var(--berry-inset);
 }
 
@@ -571,17 +395,10 @@ async function handleCompact() {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  font-size: 13px;
   font-weight: 600;
 }
 
-.scope-desc {
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.scope-policy,
-.scope-action {
+.scope-ctrl {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -591,16 +408,6 @@ async function handleCompact() {
 
 .w-84 {
   width: 84px;
-}
-
-.auto-purge-label {
-  font-size: 12px;
-}
-
-.save-hint {
-  display: block;
-  margin-top: 10px;
-  font-size: 12px;
 }
 
 @media (max-width: 860px) {

@@ -12,12 +12,12 @@ import {
   useMessage,
 } from "naive-ui";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
 
 import { apiFetch } from "../api/client.ts";
 import ChronoVirtualList from "../components/ChronoVirtualList.vue";
 import { useEventStream } from "../composables/useEventStream.ts";
-import { formatTime } from "../utils/format.ts";
+import { useQuerySync } from "../composables/useUrlQuery.ts";
+import { formatClock, formatTime } from "../utils/format.ts";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -36,124 +36,33 @@ interface LogMetaChip {
   kind: "str" | "num" | "bool-true" | "bool-false" | "err";
 }
 
-const MAX_LOG_ITEMS = 2000;
-const VALID_LEVELS = new Set<LogLevel>(["debug", "error", "info", "warn"]);
-
-const route = useRoute();
-const router = useRouter();
-const message = useMessage();
-
-const parseLevel = (raw: unknown): LogLevel | null =>
-  typeof raw === "string" && VALID_LEVELS.has(raw as LogLevel)
-    ? (raw as LogLevel)
-    : null;
-
-const loadingLogs = ref(false);
-const entries = ref<LogEntryView[]>([]);
-const scopes = ref<string[]>([]);
-const filterLevel = ref<LogLevel | null>(parseLevel(route.query.level));
-const filterScope = ref<string | null>(
-  typeof route.query.scope === "string" && route.query.scope
-    ? route.query.scope
-    : null,
-);
-const filterSearch = ref(
-  typeof route.query.q === "string" ? route.query.q : "",
-);
-const autoScroll = ref(true);
-const expandedLogIds = ref<Record<number, boolean>>({});
-
-function syncQuery() {
-  const next: Record<string, string> = {};
-
-  if (filterLevel.value) {
-    next.level = filterLevel.value;
-  }
-
-  if (filterScope.value) {
-    next.scope = filterScope.value;
-  }
-
-  const trimmed = filterSearch.value.trim();
-
-  if (trimmed) {
-    next.q = trimmed;
-  }
-
-  const currentKeys = Object.keys(route.query).filter((k) => {
-    const v = route.query[k];
-
-    return typeof v === "string" && v !== "";
-  });
-  const nextKeys = Object.keys(next);
-
-  if (
-    currentKeys.length !== nextKeys.length ||
-    !nextKeys.every((k) => route.query[k] === next[k])
-  ) {
-    void router.replace({ query: next });
-  }
+interface PreparedLogEntry extends LogEntryView {
+  clock: string;
+  tone: string;
+  hasContext: boolean;
+  chips: LogMetaChip[];
+  searchHaystack: string;
 }
 
-const levelPriority: Record<LogLevel, number> = {
+const MAX_LOG_ITEMS = 2000;
+const VALID_LEVELS = new Set<LogLevel>(["debug", "error", "info", "warn"]);
+const LEVEL_PRIORITY: Record<LogLevel, number> = {
   debug: 10,
   info: 20,
   warn: 30,
   error: 40,
 };
-
-const levelShort: Record<LogLevel, string> = {
+const LEVEL_SHORT: Record<LogLevel, string> = {
   debug: "DEBUG",
   info: "INFO",
   warn: "WARN",
   error: "ERROR",
 };
 
-const logLevelCounts = computed(() => {
-  let error = 0;
-  let warn = 0;
-
-  for (const entry of entries.value) {
-    if (entry.level === "error") {
-      error++;
-    } else if (entry.level === "warn") {
-      warn++;
-    }
-  }
-
-  return { error, warn };
-});
-
-const scopeOptions = computed(() =>
-  scopes.value.map((s) => ({ label: s, value: s })),
-);
-
-const visibleEntries = computed(() => {
-  const minPrio = filterLevel.value ? levelPriority[filterLevel.value] : 0;
-  const kw = filterSearch.value.trim().toLowerCase();
-
-  return entries.value.filter((entry) => {
-    if (levelPriority[entry.level] < minPrio) {
-      return false;
-    }
-
-    if (filterScope.value && entry.scope !== filterScope.value) {
-      return false;
-    }
-
-    if (!kw) {
-      return true;
-    }
-
-    const ctxText = JSON.stringify(entry.context).toLowerCase();
-
-    return (
-      entry.message.toLowerCase().includes(kw) ||
-      entry.scope.toLowerCase().includes(kw) ||
-      ctxText.includes(kw)
-    );
-  });
-});
+const parseLevel = (raw: unknown): LogLevel | null =>
+  typeof raw === "string" && VALID_LEVELS.has(raw as LogLevel)
+    ? (raw as LogLevel)
+    : null;
 
 function scopeTone(scope: string): string {
   if (scope === "berry" || scope === "main") {
@@ -186,17 +95,7 @@ function scopeTone(scope: string): string {
   return tones[Math.abs(hash) % tones.length];
 }
 
-function formatLogClock(ms: number): string {
-  const d = new Date(ms);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  const ss = String(d.getSeconds()).padStart(2, "0");
-  const frac = String(d.getMilliseconds()).padStart(3, "0");
-
-  return `${hh}:${mm}:${ss}.${frac}`;
-}
-
-function logMetaChips(ctx: Record<string, unknown>): LogMetaChip[] {
+function buildMetaChips(ctx: Record<string, unknown>): LogMetaChip[] {
   const chips: LogMetaChip[] = [];
 
   for (const [key, val] of Object.entries(ctx)) {
@@ -212,11 +111,7 @@ function logMetaChips(ctx: Record<string, unknown>): LogMetaChip[] {
         value: text.length > 96 ? `${text.slice(0, 96)}…` : text,
         kind: "err",
       });
-
-      continue;
-    }
-
-    if (typeof val === "number") {
+    } else if (typeof val === "number") {
       chips.push({ key, value: String(val), kind: "num" });
     } else if (typeof val === "boolean") {
       chips.push({
@@ -224,14 +119,8 @@ function logMetaChips(ctx: Record<string, unknown>): LogMetaChip[] {
         value: String(val),
         kind: val ? "bool-true" : "bool-false",
       });
-    } else if (typeof val === "string") {
-      chips.push({
-        key,
-        value: val.length > 72 ? `${val.slice(0, 72)}…` : val,
-        kind: "str",
-      });
     } else {
-      const raw = JSON.stringify(val);
+      const raw = typeof val === "string" ? val : JSON.stringify(val);
 
       chips.push({
         key,
@@ -244,15 +133,79 @@ function logMetaChips(ctx: Record<string, unknown>): LogMetaChip[] {
   return chips;
 }
 
-function toggleLogExpand(id: number) {
-  expandedLogIds.value = {
-    ...expandedLogIds.value,
-    [id]: !expandedLogIds.value[id],
+function prepareEntry(entry: LogEntryView): PreparedLogEntry {
+  const hasContext = Object.keys(entry.context).length > 0;
+  const ctxJson = hasContext ? JSON.stringify(entry.context) : "";
+
+  return {
+    ...entry,
+    clock: formatClock(entry.time, true),
+    tone: scopeTone(entry.scope),
+    hasContext,
+    chips: hasContext ? buildMetaChips(entry.context) : [],
+    searchHaystack:
+      `${entry.message}\0${entry.scope}\0${ctxJson}`.toLowerCase(),
   };
 }
 
-async function copyLogEntry(entry: LogEntryView) {
-  const line = `${new Date(entry.time).toISOString()} ${entry.level.toUpperCase()} [${entry.scope}] ${entry.message}${Object.keys(entry.context).length > 0 ? `\n${JSON.stringify(entry.context, null, 2)}` : ""}`;
+const { route, replaceQuery } = useQuerySync();
+const message = useMessage();
+
+const loadingLogs = ref(false);
+const entries = ref<PreparedLogEntry[]>([]);
+const scopes = ref<string[]>([]);
+const filterLevel = ref<LogLevel | null>(parseLevel(route.query.level));
+const filterScope = ref<string | null>(
+  typeof route.query.scope === "string" && route.query.scope
+    ? route.query.scope
+    : null,
+);
+const filterSearch = ref(
+  typeof route.query.q === "string" ? route.query.q : "",
+);
+const autoScroll = ref(true);
+const expandedLogIds = ref<Record<number, boolean>>({});
+
+const syncUrl = () =>
+  replaceQuery({
+    level: filterLevel.value,
+    scope: filterScope.value,
+    q: filterSearch.value,
+  });
+
+const logLevelCounts = computed(() => {
+  let error = 0;
+  let warn = 0;
+
+  for (const entry of entries.value) {
+    if (entry.level === "error") {
+      error++;
+    } else if (entry.level === "warn") {
+      warn++;
+    }
+  }
+
+  return { error, warn };
+});
+
+const scopeOptions = computed(() =>
+  scopes.value.map((s) => ({ label: s, value: s })),
+);
+
+const visibleEntries = computed(() => {
+  const minPrio = filterLevel.value ? LEVEL_PRIORITY[filterLevel.value] : 0;
+  const kw = filterSearch.value.trim().toLowerCase();
+
+  return entries.value.filter(
+    (entry) =>
+      LEVEL_PRIORITY[entry.level] >= minPrio &&
+      (!filterScope.value || entry.scope === filterScope.value) &&
+      (!kw || entry.searchHaystack.includes(kw)),
+  );
+});
+
+async function copyLogEntry(entry: PreparedLogEntry) {
+  const line = `${new Date(entry.time).toISOString()} ${entry.level.toUpperCase()} [${entry.scope}] ${entry.message}${entry.hasContext ? `\n${JSON.stringify(entry.context, null, 2)}` : ""}`;
 
   try {
     await navigator.clipboard.writeText(line);
@@ -280,13 +233,11 @@ async function loadLogs() {
       qs.set("search", filterSearch.value.trim());
     }
 
-    const res = await apiFetch<{
-      items: LogEntryView[];
-      latestId: number;
-      scopes: string[];
-    }>(`/api/admin/logs?${qs.toString()}`);
+    const res = await apiFetch<{ items: LogEntryView[]; scopes: string[] }>(
+      `/api/admin/logs?${qs.toString()}`,
+    );
 
-    entries.value = res.items;
+    entries.value = res.items.map(prepareEntry);
     scopes.value = res.scopes;
   } catch (err) {
     message.error(err instanceof Error ? err.message : "加载日志失败");
@@ -306,18 +257,13 @@ async function handleClear() {
 }
 
 function handleExport() {
-  const lines = visibleEntries.value.map((entry) => {
-    const ctx =
-      Object.keys(entry.context).length > 0
-        ? ` ${JSON.stringify(entry.context)}`
-        : "";
-
-    return `${new Date(entry.time).toISOString()} ${entry.level.toUpperCase()} [${entry.scope}] ${entry.message}${ctx}`;
-  });
-  const blob = new Blob([lines.join("\n")], {
-    type: "text/plain;charset=utf-8",
-  });
-  const url = URL.createObjectURL(blob);
+  const lines = visibleEntries.value.map(
+    (e) =>
+      `${new Date(e.time).toISOString()} ${e.level.toUpperCase()} [${e.scope}] ${e.message}${e.hasContext ? ` ${JSON.stringify(e.context)}` : ""}`,
+  );
+  const url = URL.createObjectURL(
+    new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" }),
+  );
   const anchor = document.createElement("a");
 
   anchor.href = url;
@@ -328,18 +274,19 @@ function handleExport() {
 
 const { paused: streamPaused, togglePause } = useEventStream(
   (type, data) => {
-    if (type === "log") {
-      const entry = data as LogEntryView;
+    if (type !== "log") {
+      return;
+    }
 
-      entries.value.push(entry);
+    const entry = prepareEntry(data as LogEntryView);
 
-      if (entries.value.length > MAX_LOG_ITEMS) {
-        entries.value.splice(0, entries.value.length - MAX_LOG_ITEMS);
-      }
+    entries.value.push(entry);
+    if (entries.value.length > MAX_LOG_ITEMS) {
+      entries.value.splice(0, entries.value.length - MAX_LOG_ITEMS);
+    }
 
-      if (entry.scope && !scopes.value.includes(entry.scope)) {
-        scopes.value = [...scopes.value, entry.scope].sort();
-      }
+    if (entry.scope && !scopes.value.includes(entry.scope)) {
+      scopes.value = [...scopes.value, entry.scope].sort();
     }
   },
   {
@@ -352,7 +299,7 @@ const { paused: streamPaused, togglePause } = useEventStream(
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
 watch([filterLevel, filterScope], () => {
-  syncQuery();
+  syncUrl();
   void loadLogs();
 });
 
@@ -362,7 +309,7 @@ watch(filterSearch, () => {
   }
 
   searchTimer = setTimeout(() => {
-    syncQuery();
+    syncUrl();
     void loadLogs();
   }, 240);
 });
@@ -371,18 +318,16 @@ watch(
   () => route.query,
   (q) => {
     const nextLevel = parseLevel(q.level);
+    const nextScope = typeof q.scope === "string" && q.scope ? q.scope : null;
+    const nextSearch = typeof q.q === "string" ? q.q : "";
 
     if (nextLevel !== filterLevel.value) {
       filterLevel.value = nextLevel;
     }
 
-    const nextScope = typeof q.scope === "string" && q.scope ? q.scope : null;
-
     if (nextScope !== filterScope.value) {
       filterScope.value = nextScope;
     }
-
-    const nextSearch = typeof q.q === "string" ? q.q : "";
 
     if (nextSearch !== filterSearch.value) {
       filterSearch.value = nextSearch;
@@ -393,7 +338,6 @@ watch(
 onMounted(() => {
   void loadLogs();
 });
-
 onUnmounted(() => {
   if (searchTimer) {
     clearTimeout(searchTimer);
@@ -442,7 +386,7 @@ onUnmounted(() => {
       <div class="filter-bar">
         <NSelect
           v-model:value="filterLevel"
-          class="w-135"
+          class="w-sm"
           clearable
           :options="[
             { label: 'DEBUG 以上', value: 'debug' },
@@ -455,7 +399,7 @@ onUnmounted(() => {
         />
         <NSelect
           v-model:value="filterScope"
-          class="w-155"
+          class="w-md"
           clearable
           filterable
           :options="scopeOptions"
@@ -464,7 +408,7 @@ onUnmounted(() => {
         />
         <NInput
           v-model:value="filterSearch"
-          class="w-240"
+          class="w-lg"
           clearable
           placeholder="过滤消息、模块或附带字段"
           size="small"
@@ -512,34 +456,26 @@ onUnmounted(() => {
         <template #default="{ item: entry }">
           <div
             class="log-entry"
-            :class="[
-              `lvl-${entry.level}`,
-              {
-                expandable: Object.keys(entry.context).length > 0,
-                expanded: Boolean(expandedLogIds[entry.id]),
-              },
-            ]"
+            :class="[`lvl-${entry.level}`, { expandable: entry.hasContext }]"
             @click="
-              Object.keys(entry.context).length > 0 && toggleLogExpand(entry.id)
+              entry.hasContext &&
+              (expandedLogIds[entry.id] = !expandedLogIds[entry.id])
             "
           >
             <div class="log-line">
               <span class="log-time tabular" :title="formatTime(entry.time)">
-                {{ formatLogClock(entry.time) }}
+                {{ entry.clock }}
               </span>
               <span class="log-lvl" :class="`lvl-${entry.level}`">
-                {{ levelShort[entry.level] }}
+                {{ LEVEL_SHORT[entry.level] }}
               </span>
-              <span class="log-scope" :class="`tone-${scopeTone(entry.scope)}`">
+              <span class="log-scope" :class="`tone-${entry.tone}`">
                 {{ entry.scope }}
               </span>
               <span class="log-msg">{{ entry.message }}</span>
-              <span
-                v-if="Object.keys(entry.context).length > 0"
-                class="log-chips"
-              >
+              <span v-if="entry.hasContext" class="log-chips">
                 <span
-                  v-for="chip in logMetaChips(entry.context)"
+                  v-for="chip in entry.chips"
                   :key="chip.key"
                   class="log-chip"
                   :class="`kind-${chip.kind}`"
@@ -550,7 +486,7 @@ onUnmounted(() => {
               </span>
               <button
                 aria-label="复制日志"
-                class="log-copy-btn"
+                class="log-copy-btn ml-auto"
                 title="复制日志"
                 type="button"
                 @click.stop="copyLogEntry(entry)"
@@ -560,10 +496,7 @@ onUnmounted(() => {
             </div>
 
             <pre
-              v-if="
-                expandedLogIds[entry.id] &&
-                Object.keys(entry.context).length > 0
-              "
+              v-if="expandedLogIds[entry.id] && entry.hasContext"
               class="log-detail"
               @click.stop
               >{{ JSON.stringify(entry.context, null, 2) }}</pre>
@@ -585,7 +518,6 @@ onUnmounted(() => {
   border-radius: 3px;
   padding: 2px 6px;
   margin-bottom: 1px;
-  transition: background-color 0.12s ease;
 }
 
 .log-entry.expandable {
@@ -605,17 +537,9 @@ onUnmounted(() => {
   background: rgb(245 158 11 / 0.06);
 }
 
-.log-entry.lvl-warn:hover {
-  background: rgb(245 158 11 / 0.11);
-}
-
 .log-entry.lvl-error {
   border-left-color: #ef4444;
   background: rgb(239 68 68 / 0.09);
-}
-
-.log-entry.lvl-error:hover {
-  background: rgb(239 68 68 / 0.15);
 }
 
 .log-line {
@@ -634,20 +558,17 @@ onUnmounted(() => {
 
 .log-lvl {
   display: inline-flex;
-  align-items: center;
   justify-content: center;
   width: 48px;
-  padding: 0 5px;
   border-radius: 3px;
   font-size: 10px;
   font-weight: 700;
-  letter-spacing: 0.04em;
   line-height: 17px;
   flex-shrink: 0;
 }
 
 .log-lvl.lvl-debug {
-  color: var(--berry-muted);
+  color: #94a3b8;
   background: rgb(148 163 184 / 0.14);
 }
 
@@ -667,8 +588,6 @@ onUnmounted(() => {
 }
 
 .log-scope {
-  display: inline-flex;
-  align-items: center;
   padding: 0 6px;
   border-radius: 3px;
   font-size: 11px;
@@ -677,32 +596,32 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
-.log-scope.tone-berry {
+.tone-berry {
   color: #f472b6;
   background: rgb(244 114 182 / 0.12);
 }
 
-.log-scope.tone-cyan {
+.tone-cyan {
   color: #38bdf8;
   background: rgb(56 189 248 / 0.12);
 }
 
-.log-scope.tone-blue {
+.tone-blue {
   color: #60a5fa;
   background: rgb(96 165 250 / 0.12);
 }
 
-.log-scope.tone-green {
+.tone-green {
   color: #4ade80;
   background: rgb(74 222 128 / 0.12);
 }
 
-.log-scope.tone-amber {
+.tone-amber {
   color: #fbbf24;
   background: rgb(251 191 36 / 0.12);
 }
 
-.log-scope.tone-purple {
+.tone-purple {
   color: #c084fc;
   background: rgb(192 132 252 / 0.12);
 }
@@ -724,13 +643,10 @@ onUnmounted(() => {
 .log-chips {
   display: inline-flex;
   flex-wrap: wrap;
-  align-items: center;
   gap: 5px;
 }
 
 .log-chip {
-  display: inline-flex;
-  align-items: baseline;
   padding: 0 5px;
   border-radius: 3px;
   background: rgb(148 163 184 / 0.09);
@@ -747,28 +663,27 @@ onUnmounted(() => {
   word-break: break-all;
 }
 
-.log-chip.kind-num .log-chip-v {
+.kind-num .log-chip-v {
   color: #fbbf24;
 }
 
-.log-chip.kind-bool-true .log-chip-v {
+.kind-bool-true .log-chip-v {
   color: #4ade80;
 }
 
-.log-chip.kind-bool-false .log-chip-v {
+.kind-bool-false .log-chip-v {
   color: #f87171;
 }
 
-.log-chip.kind-err {
+.kind-err {
   background: rgb(239 68 68 / 0.14);
 }
 
-.log-chip.kind-err .log-chip-v {
+.kind-err .log-chip-v {
   color: #fca5a5;
 }
 
 .log-copy-btn {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -778,36 +693,28 @@ onUnmounted(() => {
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: var(--berry-muted);
-  opacity: 0;
+  color: #94a3b8;
+  opacity: 0.35;
   cursor: pointer;
-  transition:
-    opacity 0.12s ease,
-    background-color 0.12s ease,
-    color 0.12s ease;
 }
 
-.log-entry:hover .log-copy-btn {
-  opacity: 0.85;
-}
-
-.log-copy-btn:hover {
+.log-entry:hover .log-copy-btn,
+.log-copy-btn:focus-visible {
   opacity: 1;
   color: #f8fafc;
   background: rgb(148 163 184 / 0.16);
 }
 
 .log-detail {
-  margin: 4px 0 4px 42px;
-  padding: 6px 10px;
+  margin: 4px 0 2px 58px;
+  padding: 6px 8px;
   border-radius: 4px;
-  border: 1px solid #1f2430;
-  background: #131822;
+  background: rgb(15 23 42 / 0.75);
   color: #cbd5e1;
   font-size: 11px;
   line-height: 1.5;
-  overflow-x: auto;
   white-space: pre-wrap;
-  word-break: break-all;
+  word-break: break-word;
+  overflow-x: auto;
 }
 </style>

@@ -1,14 +1,22 @@
-import { sql } from "kysely";
-
 import type { GateAction, GateDecisionRecord, GateStage } from "../types.ts";
 import type { EventBus } from "../utils/logger.ts";
-import type { BerryDatabase } from "./database.ts";
-import type { BerryDb } from "./schema.ts";
+import type { BerryDatabase, SqlRow } from "./db.ts";
+import { SqlWhere, mapRow, placeholders, uniquePositiveInts } from "./db.ts";
 
-const baseGateQuery = (db: BerryDb) =>
-  db
-    .selectFrom("gate_decisions")
-    .leftJoin("messages", "messages.id", "gate_decisions.message_id");
+const decodeDecision = (row: SqlRow): GateDecisionRecord =>
+  mapRow<GateDecisionRecord>(row);
+
+export interface GateDecisionInput {
+  chatKey: string;
+  messageId: number | null;
+  action: GateAction;
+  stage: GateStage;
+  confidence: number;
+  reason: string;
+  model: string;
+  durationMs: number;
+  createdAt?: number;
+}
 
 export interface GateDecisionView extends GateDecisionRecord {
   senderName: string | null;
@@ -17,60 +25,39 @@ export interface GateDecisionView extends GateDecisionRecord {
 }
 
 export class GateDecisionsStore {
-  #database: BerryDatabase;
+  #db: BerryDatabase;
   #events: EventBus;
 
   constructor(database: BerryDatabase, events: EventBus) {
-    this.#database = database;
+    this.#db = database;
     this.#events = events;
   }
 
-  public async record(input: {
-    chatKey: string;
-    messageId: number | null;
-    action: GateAction;
-    stage: GateStage;
-    confidence: number;
-    reason: string;
-    model: string;
-    durationMs: number;
-    createdAt?: number;
-  }): Promise<GateDecisionRecord> {
-    const createdAt = input.createdAt ?? Date.now();
-    const row = await this.#database.writeTx((trx) =>
-      trx
-        .insertInto("gate_decisions")
-        .values({
-          chat_key: input.chatKey,
-          message_id: input.messageId,
-          action: input.action,
-          stage: input.stage,
-          confidence: input.confidence,
-          reason: input.reason,
-          model: input.model,
-          duration_ms: input.durationMs,
-          created_at: createdAt,
-        })
-        .returningAll()
-        .executeTakeFirstOrThrow(),
-    );
-
-    const decision: GateDecisionRecord = {
-      id: row.id,
-      chatKey: row.chat_key,
-      messageId: row.message_id,
-      action: row.action as GateAction,
-      stage: row.stage as GateStage,
-      confidence: row.confidence,
-      reason: row.reason,
-      model: row.model,
-      durationMs: row.duration_ms,
-      createdAt: row.created_at,
-    };
+  public async record(input: GateDecisionInput): Promise<GateDecisionRecord> {
+    const decision = this.#insertOne(input, input.createdAt ?? Date.now());
 
     this.#events.emit({ type: "gate_decision", data: decision });
 
     return decision;
+  }
+
+  public async recordBatch(
+    inputs: readonly GateDecisionInput[],
+  ): Promise<GateDecisionRecord[]> {
+    if (inputs.length === 0) {
+      return [];
+    }
+
+    const now = Date.now();
+    const decisions = this.#db.tx(() =>
+      inputs.map((input) => this.#insertOne(input, input.createdAt ?? now)),
+    );
+
+    for (const d of decisions) {
+      this.#events.emit({ type: "gate_decision", data: d });
+    }
+
+    return decisions;
   }
 
   public async list(
@@ -83,98 +70,37 @@ export class GateDecisionsStore {
       offset?: number;
     } = {},
   ): Promise<{ items: GateDecisionView[]; total: number }> {
-    function applyFilters<T extends ReturnType<typeof baseGateQuery>>(q: T) {
-      let query = q;
+    const w = new SqlWhere()
+      .eq("gd.action", filters.action)
+      .eq("gd.stage", filters.stage)
+      .eq("gd.chat_key", filters.chatKey);
 
-      if (filters.action) {
-        query = query.where("gate_decisions.action", "=", filters.action) as T;
-      }
-
-      if (filters.stage) {
-        query = query.where("gate_decisions.stage", "=", filters.stage) as T;
-      }
-
-      if (filters.chatKey) {
-        query = query.where(
-          "gate_decisions.chat_key",
-          "=",
-          filters.chatKey,
-        ) as T;
-      }
-
-      if (filters.search) {
-        const needle = filters.search;
-
-        query = query.where((eb) =>
-          eb.or([
-            eb(
-              sql<number>`contains_text(gate_decisions.reason, ${needle})`,
-              "=",
-              1,
-            ),
-            eb(
-              sql<number>`contains_text(coalesce(messages.text, ''), ${needle})`,
-              "=",
-              1,
-            ),
-            eb(
-              sql<number>`contains_text(coalesce(messages.sender_name, ''), ${needle})`,
-              "=",
-              1,
-            ),
-          ]),
-        ) as T;
-      }
-
-      return query;
+    if (filters.search) {
+      w.add(
+        "(contains_text(gd.reason, ?) = 1 OR contains_text(coalesce(m.text, ''), ?) = 1 OR contains_text(coalesce(m.sender_name, ''), ?) = 1)",
+        filters.search,
+        filters.search,
+        filters.search,
+      );
     }
 
-    const limit = Math.min(200, Math.max(1, filters.limit ?? 50));
-    const offset = Math.max(0, filters.offset ?? 0);
-
-    const [rows, countRow] = await Promise.all([
-      applyFilters(baseGateQuery(this.#database.db))
-        .select([
-          "gate_decisions.id",
-          "gate_decisions.chat_key",
-          "gate_decisions.message_id",
-          "gate_decisions.action",
-          "gate_decisions.stage",
-          "gate_decisions.confidence",
-          "gate_decisions.reason",
-          "gate_decisions.model",
-          "gate_decisions.duration_ms",
-          "gate_decisions.created_at",
-          "messages.sender_name",
-          "messages.user_id",
-          "messages.text as message_text",
-        ])
-        .orderBy("gate_decisions.id", "desc")
-        .limit(limit)
-        .offset(offset)
-        .execute(),
-      applyFilters(baseGateQuery(this.#database.db))
-        .select(sql<number>`count(*)`.as("total"))
-        .executeTakeFirstOrThrow(),
-    ]);
+    const fromWhere = `FROM gate_decisions gd LEFT JOIN messages m ON m.id = gd.message_id ${w.sql()}`;
+    const rows = this.#db.all(
+      `SELECT gd.*, m.sender_name, m.user_id, m.text AS message_text ${fromWhere} ORDER BY gd.id DESC LIMIT ? OFFSET ?`,
+      ...w.params,
+      Math.min(200, Math.max(1, filters.limit ?? 50)),
+      Math.max(0, filters.offset ?? 0),
+    );
+    const total = Number(
+      this.#db.get<{ total: number }>(
+        `SELECT COUNT(*) AS total ${fromWhere}`,
+        ...w.params,
+      )?.total ?? 0,
+    );
 
     return {
-      items: rows.map((row) => ({
-        id: row.id,
-        chatKey: row.chat_key,
-        messageId: row.message_id,
-        action: row.action as GateAction,
-        stage: row.stage as GateStage,
-        confidence: row.confidence,
-        reason: row.reason,
-        model: row.model,
-        durationMs: row.duration_ms,
-        createdAt: row.created_at,
-        senderName: row.sender_name ?? null,
-        userId: row.user_id ?? null,
-        messageText: row.message_text ?? null,
-      })),
-      total: Number(countRow.total),
+      items: rows.map((r) => mapRow<GateDecisionView>(r)),
+      total,
     };
   }
 
@@ -183,72 +109,50 @@ export class GateDecisionsStore {
     memory: number;
     ignore: number;
   }> {
-    const rows = await this.#database.db
-      .selectFrom("gate_decisions")
-      .select(["action", sql<number>`count(*)`.as("count")])
-      .where("created_at", ">=", sinceMs)
-      .where("stage", "!=", "dry_run")
-      .groupBy("action")
-      .execute();
+    const out = { reply: 0, memory: 0, ignore: 0 };
 
-    const summary = { reply: 0, memory: 0, ignore: 0 };
-
-    for (const row of rows) {
+    for (const r of this.#db.all<{ action: string; count: number }>(
+      "SELECT action, COUNT(*) AS count FROM gate_decisions WHERE created_at >= ? AND stage != 'dry_run' GROUP BY action",
+      sinceMs,
+    )) {
       if (
-        row.action === "reply" ||
-        row.action === "memory" ||
-        row.action === "ignore"
+        r.action === "reply" ||
+        r.action === "memory" ||
+        r.action === "ignore"
       ) {
-        summary[row.action] = Number(row.count);
+        out[r.action] = Number(r.count);
       }
     }
 
-    return summary;
+    return out;
   }
 
   public async listByMessageIds(
     messageIds: number[],
   ): Promise<Map<number, GateDecisionRecord[]>> {
-    const unique = [
-      ...new Set(messageIds.filter((id) => Number.isInteger(id) && id > 0)),
-    ];
+    const unique = uniquePositiveInts(messageIds);
     const map = new Map<number, GateDecisionRecord[]>();
 
     if (unique.length === 0) {
       return map;
     }
 
-    const rows = await this.#database.db
-      .selectFrom("gate_decisions")
-      .selectAll()
-      .where("message_id", "in", unique)
-      .orderBy("created_at", "asc")
-      .orderBy("id", "asc")
-      .execute();
+    for (const row of this.#db.all(
+      `SELECT * FROM gate_decisions WHERE message_id IN (${placeholders(unique.length)}) ORDER BY created_at ASC, id ASC`,
+      ...unique,
+    )) {
+      const item = decodeDecision(row);
 
-    for (const row of rows) {
-      if (row.message_id === null) {
+      if (item.messageId === null) {
         continue;
       }
 
-      const item: GateDecisionRecord = {
-        id: row.id,
-        chatKey: row.chat_key,
-        messageId: row.message_id,
-        action: row.action as GateAction,
-        stage: row.stage as GateStage,
-        confidence: row.confidence,
-        reason: row.reason,
-        model: row.model,
-        durationMs: row.duration_ms,
-        createdAt: row.created_at,
-      };
-      const list = map.get(row.message_id);
+      const list = map.get(item.messageId);
 
       if (list) {
         list.push(item);
       } else {
-        map.set(row.message_id, [item]);
+        map.set(item.messageId, [item]);
       }
     }
 
@@ -264,34 +168,43 @@ export class GateDecisionsStore {
     proactiveReplies: number;
     lastReplyAt: number | null;
   }> {
-    const since = now - Math.max(0, windowMs);
-    const rows = await this.#database.db
-      .selectFrom("gate_decisions")
-      .leftJoin("messages", "messages.id", "gate_decisions.message_id")
-      .select([
-        "gate_decisions.created_at",
-        "messages.mentioned_bot",
-        "messages.quoted_bot",
-      ])
-      .where("gate_decisions.chat_key", "=", chatKey)
-      .where("gate_decisions.action", "=", "reply")
-      .where("gate_decisions.stage", "!=", "dry_run")
-      .where("gate_decisions.created_at", ">=", since)
-      .orderBy("gate_decisions.created_at", "desc")
-      .execute();
-
-    let proactiveReplies = 0;
-
-    for (const row of rows) {
-      if (row.mentioned_bot === 0 && row.quoted_bot === 0) {
-        proactiveReplies += 1;
-      }
-    }
+    const rows = this.#db.all<{
+      created_at: number;
+      mentioned_bot: number | null;
+      quoted_bot: number | null;
+    }>(
+      `SELECT gd.created_at, m.mentioned_bot, m.quoted_bot FROM gate_decisions gd
+       LEFT JOIN messages m ON m.id = gd.message_id
+       WHERE gd.chat_key = ? AND gd.action = 'reply' AND gd.stage != 'dry_run' AND gd.created_at >= ?
+       ORDER BY gd.created_at DESC`,
+      chatKey,
+      now - Math.max(0, windowMs),
+    );
 
     return {
       totalReplies: rows.length,
-      proactiveReplies,
+      proactiveReplies: rows.filter(
+        (r) => r.mentioned_bot === 0 && r.quoted_bot === 0,
+      ).length,
       lastReplyAt: rows[0]?.created_at ?? null,
     };
+  }
+
+  #insertOne(input: GateDecisionInput, createdAt: number): GateDecisionRecord {
+    return decodeDecision(
+      this.#db.get(
+        `INSERT INTO gate_decisions (chat_key, message_id, action, stage, confidence, reason, model, duration_ms, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        input.chatKey,
+        input.messageId,
+        input.action,
+        input.stage,
+        input.confidence,
+        input.reason,
+        input.model,
+        input.durationMs,
+        createdAt,
+      )!,
+    );
   }
 }

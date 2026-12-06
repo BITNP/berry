@@ -1,18 +1,24 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { mkdir, stat, writeFile } from "node:fs/promises";
-import { basename, extname, join, resolve, sep } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { basename, extname, join } from "node:path";
 
 import { fileTypeFromBuffer } from "file-type";
-import type { H3Event, Router } from "h3";
-import { createError, defineEventHandler, setHeader } from "h3";
-import { lookup } from "mrmime";
+import type { Router } from "h3";
+import { createError, defineEventHandler } from "h3";
 import { Type } from "typebox";
 
 import type { BerryApp } from "../../app.ts";
-import { verifySignedStickerParams } from "../../media/sticker-url.ts";
-import type { ChatKey, StickerRecord } from "../../types.ts";
-import { idParamSchema, parseBody, parseParams, parseQuery } from "../http.ts";
+import { verifySignedStickerParams } from "../../media/stickers.ts";
+import type { ChatKey } from "../../types.ts";
+import {
+  getAdminSession,
+  idParamSchema,
+  parseBody,
+  parseParams,
+  parseQuery,
+  reviewStatusSchema,
+  serveAssetFile,
+} from "../http.ts";
 
 const memoryScopeSchema = Type.Union([
   Type.Literal("global"),
@@ -20,44 +26,66 @@ const memoryScopeSchema = Type.Union([
   Type.Literal("user"),
 ]);
 
-const reviewStatusSchema = Type.Union([
-  Type.Literal("approved"),
-  Type.Literal("pending"),
-]);
-
-const listMemoriesQuerySchema = Type.Object({
-  scope: Type.Optional(memoryScopeSchema),
-  ownerId: Type.Optional(Type.String()),
+const jargonCreateSchema = Type.Object({
+  term: Type.String({ minLength: 1, maxLength: 48 }),
+  aliases: Type.Optional(Type.Array(Type.String())),
+  meaning: Type.String({ minLength: 1, maxLength: 240 }),
+  status: Type.Optional(reviewStatusSchema),
 });
 
-const deleteMemoryQuerySchema = Type.Object({
-  scope: memoryScopeSchema,
-  ownerId: Type.String({ default: "" }),
-  key: Type.String({ default: "" }),
-});
-
-const upsertMemoryBodySchema = Type.Object({
-  scope: memoryScopeSchema,
-  ownerId: Type.String({ default: "" }),
-  key: Type.String({ minLength: 1 }),
-  summary: Type.String({ default: "" }),
-  content: Type.String({ default: "" }),
-  expiresAt: Type.Optional(
-    Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
-  ),
-});
+const jargonPatchSchema = Type.Partial(jargonCreateSchema);
 
 const userIdParamSchema = Type.Object({
   userId: Type.String({ minLength: 1 }),
 });
 
+const ALLOWED_STICKER_MIMES = new Set([
+  "image/gif",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
+const MAX_STICKER_UPLOAD_BYTES = 8 * 1024 * 1024;
+const NAME_CACHE_TTL_MS = 5 * 60 * 1000;
+
+const reviewerName = (session: { name: string; subject: string }): string =>
+  session.name.trim() || session.subject;
+
 export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
+  const memberNameCache = new Map<
+    string,
+    { name: string; expiresAt: number }
+  >();
+
+  async function cachedMemberName(
+    userId: string,
+    stored: string,
+  ): Promise<string> {
+    const now = Date.now();
+    const hit = memberNameCache.get(userId);
+
+    if (hit && hit.expiresAt > now) {
+      return hit.name || stored;
+    }
+
+    const name = (await berry.social.resolveMemberName(userId)) || "";
+
+    memberNameCache.set(userId, { name, expiresAt: now + NAME_CACHE_TTL_MS });
+
+    return name || stored;
+  }
+
   // Memories
   router.get(
     "/api/admin/memories",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const query = await parseQuery(event, listMemoriesQuerySchema);
+      const query = await parseQuery(
+        event,
+        Type.Object({
+          scope: Type.Optional(memoryScopeSchema),
+          ownerId: Type.Optional(Type.String()),
+        }),
+      );
 
       return { items: await berry.store.memories.list(query) };
     }),
@@ -65,21 +93,35 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
 
   router.put(
     "/api/admin/memories",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const body = await parseBody(event, upsertMemoryBodySchema);
-
-      return berry.store.memories.upsert(body);
-    }),
+    defineEventHandler(async (event) =>
+      berry.store.memories.upsert(
+        await parseBody(
+          event,
+          Type.Object({
+            scope: memoryScopeSchema,
+            ownerId: Type.String({ default: "" }),
+            key: Type.String({ minLength: 1 }),
+            summary: Type.String({ default: "" }),
+            content: Type.String({ default: "" }),
+            expiresAt: Type.Optional(
+              Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
+            ),
+          }),
+        ),
+      ),
+    ),
   );
 
   router.delete(
     "/api/admin/memories",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { scope, ownerId, key } = await parseQuery(
         event,
-        deleteMemoryQuerySchema,
+        Type.Object({
+          scope: memoryScopeSchema,
+          ownerId: Type.String({ default: "" }),
+          key: Type.String({ default: "" }),
+        }),
       );
 
       return {
@@ -88,11 +130,10 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
     }),
   );
 
-  // Jargon dictionary (global across all chats)
+  // Jargon dictionary
   router.get(
     "/api/admin/jargon",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const query = await parseQuery(
         event,
         Type.Object({
@@ -107,44 +148,29 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
 
   router.post(
     "/api/admin/jargon",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const body = await parseBody(
-        event,
-        Type.Object({
-          term: Type.String({ minLength: 1, maxLength: 48 }),
-          aliases: Type.Optional(Type.Array(Type.String())),
-          meaning: Type.String({ minLength: 1, maxLength: 240 }),
-          status: Type.Optional(reviewStatusSchema),
-        }),
-      );
-
-      return berry.store.jargon.upsert({ ...body, source: "manual" });
-    }),
+    defineEventHandler(async (event) =>
+      berry.store.jargon.upsert({
+        ...(await parseBody(event, jargonCreateSchema)),
+        source: "manual",
+      }),
+    ),
   );
 
   router.patch(
     "/api/admin/jargon/:id",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { id } = await parseParams(
         event,
         idParamSchema,
         "无效的黑话词条 ID",
       );
-      const body = await parseBody(
-        event,
-        Type.Object({
-          term: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })),
-          aliases: Type.Optional(Type.Array(Type.String())),
-          meaning: Type.Optional(Type.String({ minLength: 1, maxLength: 240 })),
-          status: Type.Optional(reviewStatusSchema),
-        }),
+      const updated = await berry.store.jargon.update(
+        id,
+        await parseBody(event, jargonPatchSchema),
       );
-      const updated = await berry.store.jargon.update(id, body);
 
       if (!updated) {
-        throw createError({ statusCode: 404, statusMessage: "词条不存在" });
+        throw createError({ statusCode: 404, message: "词条不存在" });
       }
 
       return updated;
@@ -154,7 +180,6 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
   router.delete(
     "/api/admin/jargon/:id",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { id } = await parseParams(
         event,
         idParamSchema,
@@ -168,58 +193,39 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
   router.post(
     "/api/admin/jargon/distill",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const body = await parseBody(
+      const { chatKey } = await parseBody(
         event,
         Type.Object({ chatKey: Type.String({ minLength: 1 }) }),
       );
 
       return {
         ok: true,
-        ...(await berry.social.distillChatJargon(body.chatKey as ChatKey)),
+        ...(await berry.social.distillChatJargon(chatKey as ChatKey)),
       };
     }),
   );
 
   // Member impressions
-  async function mapWithConcurrency<T, R>(
-    items: readonly T[],
-    limit: number,
-    fn: (item: T) => Promise<R>,
-  ): Promise<R[]> {
-    const results = Array.from<R>({ length: items.length });
-    let nextIndex = 0;
-
-    async function worker() {
-      while (nextIndex < items.length) {
-        const idx = nextIndex++;
-
-        results[idx] = await fn(items[idx]!);
-      }
-    }
-
-    await Promise.all(
-      Array.from({ length: Math.min(limit, items.length) }, () => worker()),
-    );
-
-    return results;
-  }
-
   router.get(
     "/api/admin/impressions",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const query = await parseQuery(
         event,
         Type.Object({ search: Type.Optional(Type.String()) }),
       );
-
       const rows = await berry.store.impressions.list();
-      const resolved = await mapWithConcurrency(rows, 8, async (item) => {
-        const name = await berry.social.resolveMemberName(item.userId);
+      const resolved = await Promise.all(
+        rows.map(async (item) => {
+          const displayName = await cachedMemberName(
+            item.userId,
+            item.displayName,
+          );
 
-        return name ? { ...item, displayName: name } : item;
-      });
+          return displayName === item.displayName
+            ? item
+            : { ...item, displayName };
+        }),
+      );
       const kw = query.search?.trim().toLowerCase() ?? "";
 
       return {
@@ -238,7 +244,6 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
   router.put(
     "/api/admin/impressions/:userId",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { userId } = await parseParams(
         event,
         userIdParamSchema,
@@ -254,7 +259,7 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
       );
       const displayName =
         body.displayName?.trim() ||
-        (await berry.social.resolveMemberName(userId)) ||
+        (await cachedMemberName(userId, "")) ||
         undefined;
 
       return berry.store.impressions.upsert({
@@ -270,7 +275,6 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
   router.delete(
     "/api/admin/impressions/:userId",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { userId } = await parseParams(
         event,
         userIdParamSchema,
@@ -284,17 +288,20 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
   router.post(
     "/api/admin/impressions/:userId/refresh",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { userId } = await parseParams(
         event,
         userIdParamSchema,
         "无效成员 QQ 号",
       );
-      const item = await berry.social.refreshMemberImpression(userId, {
-        force: true,
-      });
 
-      return { ok: true, item };
+      memberNameCache.delete(userId);
+
+      return {
+        ok: true,
+        item: await berry.social.refreshMemberImpression(userId, {
+          force: true,
+        }),
+      };
     }),
   );
 
@@ -302,7 +309,6 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
   router.get(
     "/api/admin/stickers",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const query = await parseQuery(
         event,
         Type.Object({
@@ -316,35 +322,7 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
     }),
   );
 
-  async function serveStickerFile(
-    event: H3Event,
-    sticker: StickerRecord,
-    cacheControl: string,
-  ) {
-    const root = resolve(berry.store.assetsDir);
-    const resolvedFile = resolve(sticker.filePath);
-
-    if (!resolvedFile.startsWith(`${root}${sep}`)) {
-      throw createError({ statusCode: 403, statusMessage: "非法文件路径" });
-    }
-
-    try {
-      await stat(resolvedFile);
-    } catch {
-      throw createError({ statusCode: 404, statusMessage: "文件已不存在" });
-    }
-
-    setHeader(
-      event,
-      "Content-Type",
-      sticker.mimeType || lookup(resolvedFile) || "application/octet-stream",
-    );
-    setHeader(event, "Cache-Control", cacheControl);
-
-    return createReadStream(resolvedFile);
-  }
-
-  // Signed short-lived sticker media route for OneBot/NapCat image fetch (avoids gateway HTTP 413 on large base64 payloads).
+  // Public signed short-lived route for OneBot/NapCat image fetch (outside /api/admin).
   router.get(
     "/api/media/stickers/:id",
     defineEventHandler(async (event) => {
@@ -381,32 +359,40 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
         throw createError({ statusCode: 404, message: "表情包不存在" });
       }
 
-      return serveStickerFile(event, sticker, "private, max-age=300");
+      return serveAssetFile(
+        event,
+        berry.store.assetsDir,
+        sticker.filePath,
+        sticker.mimeType,
+        "private, max-age=300",
+      );
     }),
   );
 
   router.get(
     "/api/admin/stickers/:id/file",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { id } = await parseParams(event, idParamSchema, "无效的表情包 ID");
       const sticker = await berry.store.stickers.get(id);
 
       if (!sticker?.filePath) {
-        throw createError({ statusCode: 404, statusMessage: "表情包不存在" });
+        throw createError({ statusCode: 404, message: "表情包不存在" });
       }
 
-      return serveStickerFile(event, sticker, "private, max-age=3600");
+      return serveAssetFile(
+        event,
+        berry.store.assetsDir,
+        sticker.filePath,
+        sticker.mimeType,
+        "private, max-age=3600",
+      );
     }),
   );
-
-  const reviewerName = (session: { name: string; subject: string }): string =>
-    session.name.trim() || session.subject;
 
   router.patch(
     "/api/admin/stickers/:id",
     defineEventHandler(async (event) => {
-      const session = await berry.auth.requireAdmin(event);
+      const session = getAdminSession(event);
       const { id } = await parseParams(event, idParamSchema, "无效的表情包 ID");
       const body = await parseBody(
         event,
@@ -423,7 +409,7 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
       });
 
       if (!updated) {
-        throw createError({ statusCode: 404, statusMessage: "表情包不存在" });
+        throw createError({ statusCode: 404, message: "表情包不存在" });
       }
 
       return updated;
@@ -433,7 +419,6 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
   router.delete(
     "/api/admin/stickers/:id",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { id } = await parseParams(event, idParamSchema, "无效的表情包 ID");
 
       return { deleted: await berry.store.stickers.remove(id) };
@@ -443,7 +428,7 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
   router.post(
     "/api/admin/stickers/from-asset/:assetId",
     defineEventHandler(async (event) => {
-      const session = await berry.auth.requireAdmin(event);
+      const session = getAdminSession(event);
       const { assetId } = await parseParams(
         event,
         Type.Object({ assetId: Type.Integer({ minimum: 1 }) }),
@@ -454,7 +439,7 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
       if (asset?.kind !== "image" || !asset.filePath || !asset.sha256) {
         throw createError({
           statusCode: 404,
-          statusMessage: "未找到已缓存的图片附件",
+          message: "未找到已缓存的图片附件",
         });
       }
 
@@ -474,18 +459,10 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
     }),
   );
 
-  const ALLOWED_STICKER_MIMES = new Set([
-    "image/gif",
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-  ]);
-  const MAX_STICKER_UPLOAD_BYTES = 8 * 1024 * 1024;
-
   router.post(
     "/api/admin/stickers/upload",
     defineEventHandler(async (event) => {
-      const session = await berry.auth.requireAdmin(event);
+      const session = getAdminSession(event);
       const body = await parseBody(
         event,
         Type.Object({
@@ -522,10 +499,9 @@ export function registerKnowledgeRoutes(router: Router, berry: BerryApp): void {
 
       const sha256 = createHash("sha256").update(bytes).digest("hex");
       const stickerDir = join(berry.store.assetsDir, "stickers");
-
-      await mkdir(stickerDir, { recursive: true });
       const filePath = join(stickerDir, `${sha256}.${detected.ext}`);
 
+      await mkdir(stickerDir, { recursive: true });
       await writeFile(filePath, bytes);
 
       const fallbackName = body.filename

@@ -14,8 +14,6 @@ const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
 
 // Unicode emoji decimal codepoints known to render in QQ's emoji-like reaction
 // panel (QQ official EmojiType=2 list + verified QQNT entries like ㊗️ and ❤️).
-// Sending arbitrary codepoints outside this set (e.g. 🥵 / 129397) renders as a
-// blank reaction chip on QQ clients.
 const SUPPORTED_UNICODE_REACTIONS: readonly (readonly [
   id: string,
   emoji: string,
@@ -77,26 +75,7 @@ const SUPPORTED_UNICODE_REACTIONS: readonly (readonly [
   ["128563", "😳", "瞪眼", ["震惊", "脸红"]],
 ];
 
-const SUPPORTED_UNICODE_REACTION_IDS = new Set<string>(
-  SUPPORTED_UNICODE_REACTIONS.map(([id]) => id),
-);
-const UNICODE_BY_ID = new Map<string, QFaceEntry>();
-
-function extractSupportedUnicodeEmojiCodepoint(text: string): string | null {
-  const base = text.replace(/\uFE0F$/u, "").replace(/\p{Emoji_Modifier}$/u, "");
-
-  if (!SINGLE_UNICODE_EMOJI_RE.test(base)) {
-    return null;
-  }
-
-  const id = String(base.codePointAt(0)!);
-
-  return SUPPORTED_UNICODE_REACTION_IDS.has(id) ? id : null;
-}
-
-// Common colloquial aliases that differ from QQNT's official `describe` text.
-// Note: QQ face 277 ("汪汪") is the actual Shiba Inu dog-head ("狗头"), whereas
-// legacy face 179 ("doge") renders as a blushing yellow side-eye face in QQNT.
+// QQ face 277 ("汪汪") is the actual Shiba Inu dog-head ("狗头") in QQNT.
 const QFACE_ALIASES: Record<string, string> = {
   狗头: "277",
   柴犬: "277",
@@ -110,46 +89,46 @@ const QFACE_ALIASES: Record<string, string> = {
   谢谢: "297",
 };
 
+const ENTRIES: QFaceEntry[] = [];
 const BY_ID = new Map<string, QFaceEntry>();
 const BY_NAME = new Map<string, string>();
 
-for (const tuple of QFACE_CATALOG) {
-  const [id, name, words = []] = tuple;
-  const entry: QFaceEntry = { id, name, kind: "qface", associateWords: words };
+function indexEntry(entry: QFaceEntry): void {
+  ENTRIES.push(entry);
+  BY_ID.set(entry.id, entry);
+  const key = entry.name.toLowerCase();
 
-  BY_ID.set(id, entry);
-
-  const normalized = name.toLowerCase();
-
-  if (!BY_NAME.has(normalized)) {
-    BY_NAME.set(normalized, id);
+  if (!BY_NAME.has(key)) {
+    BY_NAME.set(key, entry.id);
   }
 }
 
-for (const [alias, id] of Object.entries(QFACE_ALIASES)) {
-  const normalized = alias.toLowerCase();
+for (const [id, name, words = []] of QFACE_CATALOG) {
+  indexEntry({ id, name, kind: "qface", associateWords: words });
+}
 
-  if (!BY_NAME.has(normalized) && BY_ID.has(id)) {
-    BY_NAME.set(normalized, id);
+for (const [alias, id] of Object.entries(QFACE_ALIASES)) {
+  const key = alias.toLowerCase();
+
+  if (!BY_NAME.has(key) && BY_ID.has(id)) {
+    BY_NAME.set(key, id);
   }
 }
 
 for (const [id, emoji, name, words = []] of SUPPORTED_UNICODE_REACTIONS) {
-  const entry: QFaceEntry = {
-    id,
-    name,
-    emoji,
-    kind: "unicode",
-    associateWords: words,
-  };
+  indexEntry({ id, name, emoji, kind: "unicode", associateWords: words });
+}
 
-  UNICODE_BY_ID.set(id, entry);
+function extractSupportedUnicodeEmojiCodepoint(text: string): string | null {
+  const base = text.replace(/\uFE0F$/u, "").replace(/\p{Emoji_Modifier}$/u, "");
 
-  const normalized = name.toLowerCase();
-
-  if (!BY_NAME.has(normalized)) {
-    BY_NAME.set(normalized, id);
+  if (!SINGLE_UNICODE_EMOJI_RE.test(base)) {
+    return null;
   }
+
+  const id = String(base.codePointAt(0)!);
+
+  return BY_ID.get(id)?.kind === "unicode" ? id : null;
 }
 
 function decodeUnicodeEmojiId(id: string): string | null {
@@ -181,17 +160,11 @@ export function qfaceName(rawId: unknown): string {
 
   const known = BY_ID.get(key);
 
-  if (known) {
+  if (known?.kind === "qface") {
     return known.name;
   }
 
-  const unicode = decodeUnicodeEmojiId(key);
-
-  if (unicode) {
-    return unicode;
-  }
-
-  return `#${key}`;
+  return decodeUnicodeEmojiId(key) ?? `#${key}`;
 }
 
 function stripDecorators(raw: string): string {
@@ -207,19 +180,6 @@ function stripDecorators(raw: string): string {
   return text.replace(/^\/+/, "").trim();
 }
 
-/**
- * Resolve any reaction input into the numeric `emoji_id` string expected by
- * NapCat `set_msg_emoji_like`:
- *
- * - Valid numeric IDs in the QQNT catalog (`"76"`, `"478"`) or QQ's supported
- *   Unicode reaction whitelist (`"12951"`, `"128077"`) pass through; unknown or
- *   unsupported numeric IDs are rejected so QQ clients won't render blank
- *   chips.
- * - Supported single Unicode emojis (`"㊗️"`, `"🔥"`, `"👍"`, `"❤️"`) resolve to
- *   their decimal Unicode codepoint.
- * - Official QQNT native face names & aliases (`"对的对的"`, `"吃瓜"`, `"狗头"`) resolve
- *   to their numeric QQ face ID (`"478"`, `"271"`, `"277"`).
- */
 export function resolveReactionEmojiId(input: string): string {
   const cleaned = stripDecorators(input);
 
@@ -228,7 +188,7 @@ export function resolveReactionEmojiId(input: string): string {
   }
 
   if (/^\d+$/.test(cleaned)) {
-    if (BY_ID.has(cleaned) || SUPPORTED_UNICODE_REACTION_IDS.has(cleaned)) {
+    if (BY_ID.has(cleaned)) {
       return cleaned;
     }
 
@@ -237,16 +197,12 @@ export function resolveReactionEmojiId(input: string): string {
     );
   }
 
-  const byName = BY_NAME.get(cleaned.toLowerCase());
+  const resolved =
+    BY_NAME.get(cleaned.toLowerCase()) ??
+    extractSupportedUnicodeEmojiCodepoint(cleaned);
 
-  if (byName) {
-    return byName;
-  }
-
-  const unicodeId = extractSupportedUnicodeEmojiCodepoint(cleaned);
-
-  if (unicodeId) {
-    return unicodeId;
+  if (resolved) {
+    return resolved;
   }
 
   throw new Error(
@@ -270,46 +226,35 @@ export function searchQFaceCatalog(
 } {
   const capped = Math.min(100, Math.max(1, limit));
   const cleaned = stripDecorators(query);
-
   const resolvedUnicodeId = cleaned
     ? (extractSupportedUnicodeEmojiCodepoint(cleaned) ?? undefined)
     : undefined;
-
   const needle = cleaned.toLowerCase();
   const aliasTargetId = needle ? BY_NAME.get(needle) : undefined;
   const matched: QFaceEntry[] = [];
-  const seen = new Set<string>();
-
-  function pushIfNew(entry: QFaceEntry) {
-    if (!seen.has(entry.id)) {
-      seen.add(entry.id);
-      matched.push(entry);
-    }
-  }
 
   if (resolvedUnicodeId) {
-    const unicodeEntry = UNICODE_BY_ID.get(resolvedUnicodeId);
+    const unicodeEntry = BY_ID.get(resolvedUnicodeId);
 
     if (unicodeEntry) {
-      pushIfNew(unicodeEntry);
+      matched.push(unicodeEntry);
     }
   }
 
-  for (const entry of [...BY_ID.values(), ...UNICODE_BY_ID.values()]) {
-    if (!needle) {
-      pushIfNew(entry);
-
+  for (const entry of ENTRIES) {
+    if (entry.id === resolvedUnicodeId) {
       continue;
     }
 
     if (
+      !needle ||
       entry.id === needle ||
       entry.id === aliasTargetId ||
       entry.emoji === cleaned ||
       entry.name.toLowerCase().includes(needle) ||
       entry.associateWords.some((w) => w.toLowerCase().includes(needle))
     ) {
-      pushIfNew(entry);
+      matched.push(entry);
     }
   }
 

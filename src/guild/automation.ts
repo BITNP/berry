@@ -1,5 +1,3 @@
-import { setTimeout as delay } from "node:timers/promises";
-
 import { TZDate } from "@date-fns/tz";
 import { format, startOfWeek, subWeeks } from "date-fns";
 
@@ -11,28 +9,30 @@ import {
   resolveMaxOutputTokens,
   resolveThinkingEffort,
 } from "../config/settings.ts";
-import type { MessageGatewayClient } from "../gateway/client.ts";
+import type {
+  MessageGatewayClient,
+  SubjectNotifyOutcome,
+} from "../gateway/client.ts";
+import { notifySubjectByQQ } from "../gateway/client.ts";
 import type { IdentityDirectory } from "../identity/keycloak.ts";
 import type { Store } from "../store/index.ts";
 import { computeNextRunAt } from "../store/schedules.ts";
-import { makeChatKey } from "../utils/chat-key.ts";
 import { Logger } from "../utils/logger.ts";
 import type { ShortLinkClient } from "../utils/shortlink.ts";
+import { runSseLoop } from "../utils/sse.ts";
 import { errorMessage, formatDateTime, formatDay } from "../utils/time.ts";
 import type { GuildEvent, GuildInternalClient } from "./client.ts";
 
 const DUE_CURSOR = "guild_due_cursor";
 const EVENT_CURSOR = "guild_event_cursor";
 const WEEKLY_CURSOR = "guild_weekly_last_period";
+const WEEKLY_NEXT_RUN_CURSOR = "guild_weekly_next_run";
+const DUE_NOTIFY_CONCURRENCY = 5;
 
 export function previousNaturalWeek(
   atMs = Date.now(),
   timeZone = "Asia/Shanghai",
-): {
-  start: Date;
-  end: Date;
-  label: string;
-} {
+): { start: Date; end: Date; label: string } {
   const thisMonday = startOfWeek(new TZDate(atMs, timeZone), {
     weekStartsOn: 1,
   });
@@ -60,7 +60,6 @@ export class GuildAutomationRunner {
   #running = false;
   #lastPollAt = 0;
   #streamConnected = false;
-  #stopController: AbortController | null = null;
   #streamAbort: AbortController | null = null;
   #streamPromise: Promise<void> | null = null;
   #eventQueue: Promise<unknown> = Promise.resolve();
@@ -91,9 +90,6 @@ export class GuildAutomationRunner {
 
   public start(): void {
     this.#started = true;
-    this.#stopController?.abort();
-    this.#stopController = new AbortController();
-
     if (!this.#timer) {
       this.#timer = setInterval(() => {
         void this.tick();
@@ -106,9 +102,6 @@ export class GuildAutomationRunner {
 
   public async stop(): Promise<void> {
     this.#started = false;
-    this.#stopController?.abort();
-    this.#stopController = null;
-
     if (this.#timer) {
       clearInterval(this.#timer);
       this.#timer = null;
@@ -123,40 +116,47 @@ export class GuildAutomationRunner {
       return;
     }
 
-    if (this.#shouldStream()) {
-      if (!this.#streamPromise) {
-        const promise = this.#runStreamLoop().finally(() => {
-          if (this.#streamPromise === promise) {
-            this.#streamPromise = null;
-          }
-        });
-
-        this.#streamPromise = promise;
-      }
-    } else {
+    if (!this.#shouldStream()) {
       void this.#stopStream();
+
+      return;
     }
+
+    if (this.#streamPromise) {
+      return;
+    }
+
+    const ctrl = new AbortController();
+
+    this.#streamAbort = ctrl;
+    const promise = this.#startStream(ctrl).finally(() => {
+      if (this.#streamPromise === promise) {
+        this.#streamPromise = null;
+      }
+
+      if (this.#streamAbort === ctrl) {
+        this.#streamAbort = null;
+      }
+    });
+
+    this.#streamPromise = promise;
   }
 
   public async tick(): Promise<void> {
-    if (this.#running || !this.#guild.enabled) {
-      return;
-    }
-
     const settings = this.#getSettings();
 
-    if (!settings.guildAutomation.enabled) {
-      return;
-    }
-
-    const now = Date.now();
-
-    if (now - this.#lastPollAt < settings.guildAutomation.pollSeconds * 1000) {
+    if (
+      this.#running ||
+      !this.#guild.enabled ||
+      !settings.guildAutomation.enabled ||
+      Date.now() - this.#lastPollAt <
+        settings.guildAutomation.pollSeconds * 1000
+    ) {
       return;
     }
 
     this.#running = true;
-    this.#lastPollAt = now;
+    this.#lastPollAt = Date.now();
 
     try {
       if (settings.guildAutomation.dueReminderEnabled) {
@@ -182,7 +182,6 @@ export class GuildAutomationRunner {
 
   public async runDueReminders(): Promise<{ notified: number }> {
     this.#guild.assertEnabled();
-
     const settings = this.#getSettings();
     const saved = await this.#store.cursors.get(DUE_CURSOR);
 
@@ -203,25 +202,42 @@ export class GuildAutomationRunner {
       advanceHours: settings.guildAutomation.dueAdvanceHours,
       includeOverdue: false,
     });
-
-    let notified = 0;
-
-    for (const item of res.items) {
-      const dueMs = Date.parse(item.dueAt);
-      const deadline = formatDateTime(dueMs, settings.bot.timezone);
+    const tasks = res.items.flatMap((item) => {
+      const deadline = formatDateTime(
+        Date.parse(item.dueAt),
+        settings.bot.timezone,
+      );
       const url = this.#env.guildPublicUrl
         ? `\n${this.#env.guildPublicUrl}/nodes/${item.id}`
         : "";
       const text = `任务即将到期：${item.title}\n截止时间：${deadline}${url}`;
 
-      for (const subject of item.leaders) {
-        if (await this.#notifySubject(subject, text, settings.bot.botQQ)) {
+      return item.leaders.map((subject) => ({ subject, text }));
+    });
+    let notified = 0;
+    let retryableFailures = 0;
+
+    for (let i = 0; i < tasks.length; i += DUE_NOTIFY_CONCURRENCY) {
+      const results = await Promise.all(
+        tasks
+          .slice(i, i + DUE_NOTIFY_CONCURRENCY)
+          .map((t) =>
+            this.#notifySubject(t.subject, t.text, settings.bot.botQQ),
+          ),
+      );
+
+      for (const r of results) {
+        if (r.status === "accepted") {
           notified++;
+        } else if (r.status === "failed" || r.status === "indeterminate") {
+          retryableFailures++;
         }
       }
     }
 
-    await this.#store.cursors.set(DUE_CURSOR, res.serverTime);
+    if (notified > 0 || retryableFailures === 0) {
+      await this.#store.cursors.set(DUE_CURSOR, res.serverTime);
+    }
 
     return { notified };
   }
@@ -233,10 +249,8 @@ export class GuildAutomationRunner {
       const settings = this.#getSettings();
       const saved = await this.#store.cursors.get(EVENT_CURSOR);
 
-      if (!saved) {
-        const seed = await this.#guild.listEvents(0, 1);
-
-        await this.#store.cursors.set(EVENT_CURSOR, String(seed.latestId));
+      if (saved === null) {
+        await this.#seedEventCursor();
 
         return { notified: 0 };
       }
@@ -246,9 +260,18 @@ export class GuildAutomationRunner {
 
       while (true) {
         const batch = await this.#guild.listEvents(cursor, 100);
+        let blocked = false;
 
         for (const ev of batch.items) {
-          if (await this.#processEvent(ev, settings)) {
+          const outcome = await this.#processEvent(ev, settings);
+
+          if (outcome === "retry") {
+            blocked = true;
+
+            break;
+          }
+
+          if (outcome === "notified") {
             notified++;
           }
 
@@ -256,8 +279,7 @@ export class GuildAutomationRunner {
         }
 
         await this.#store.cursors.set(EVENT_CURSOR, String(cursor));
-
-        if (!batch.hasMore) {
+        if (blocked || !batch.hasMore) {
           break;
         }
       }
@@ -286,13 +308,11 @@ export class GuildAutomationRunner {
       period.start.toISOString(),
       period.end.toISOString(),
     );
-
     const endDisplay = formatDay(
       period.end.getTime() - 86_400 * 1000,
       "Asia/Shanghai",
     );
     const title = `看板周报 ${period.label} 至 ${endDisplay}`;
-
     let summary = "本周无新增自动化总结（主模型未配置）。";
 
     if (settings.mainModel.apiKey && settings.mainModel.model) {
@@ -324,14 +344,13 @@ export class GuildAutomationRunner {
                 periodStart: data.start,
                 periodEndExclusive: data.end,
                 snapshotAt: data.snapshotAt,
-                createdInPeriod: data.createdNodes.map((n) => ({
-                  id: n.id,
-                  title: n.title,
+                createdInPeriod: data.createdNodes.map(({ id, title: t }) => ({
+                  id,
+                  title: t,
                 })),
-                completedInPeriod: data.completedNodes.map((n) => ({
-                  id: n.id,
-                  title: n.title,
-                })),
+                completedInPeriod: data.completedNodes.map(
+                  ({ id, title: t }) => ({ id, title: t }),
+                ),
                 commentsInPeriod: data.recentComments
                   .slice(0, 100)
                   .map((c) => ({
@@ -367,7 +386,6 @@ export class GuildAutomationRunner {
 
 ${summary}
 `;
-
     const published = await this.#bunko.publishOrAppend({
       title,
       folderId: settings.guildAutomation.weeklyFolderId || null,
@@ -394,13 +412,11 @@ ${summary}
   }
 
   #shouldStream(): boolean {
-    if (!this.#started || !this.#guild.enabled) {
-      return false;
-    }
-
     const settings = this.#getSettings();
 
     return (
+      this.#started &&
+      this.#guild.enabled &&
       settings.guildAutomation.enabled &&
       settings.guildAutomation.assignmentsEnabled
     );
@@ -408,122 +424,76 @@ ${summary}
 
   async #stopStream(): Promise<void> {
     this.#streamConnected = false;
-
-    if (this.#streamAbort) {
-      this.#streamAbort.abort();
-      this.#streamAbort = null;
-    }
-
-    if (this.#streamPromise) {
-      await this.#streamPromise.catch(() => undefined);
-    }
+    this.#streamAbort?.abort();
+    this.#streamAbort = null;
+    await this.#streamPromise?.catch(() => undefined);
   }
 
-  async #runStreamLoop(): Promise<void> {
-    let backoffMs = 2000;
+  #startStream(ctrl: AbortController): Promise<void> {
+    return runSseLoop({
+      name: "Guild",
+      logger: this.#logger,
+      signal: ctrl.signal,
+      shouldContinue: () => this.#shouldStream(),
+      buildRequest: async () => {
+        const after = await this.#enqueueEventWork(async () => {
+          const saved = await this.#store.cursors.get(EVENT_CURSOR);
 
-    while (this.#shouldStream()) {
-      const ctrl = new AbortController();
-      let openedAt = 0;
-
-      this.#streamAbort = ctrl;
-
-      try {
-        const after = await this.#ensureEventCursor();
-
-        if (!this.#shouldStream() || ctrl.signal.aborted) {
-          break;
-        }
-
-        openedAt = Date.now();
-
-        for await (const frame of this.#guild.streamEvents(
-          after,
-          ctrl.signal,
-          () => {
-            this.#streamConnected = true;
-            backoffMs = 2000;
-          },
-        )) {
-          if (!this.#shouldStream() || ctrl.signal.aborted) {
-            break;
-          }
-
-          if (!frame.data) {
-            continue;
-          }
-
-          let parsed: GuildEvent;
-
-          try {
-            parsed = JSON.parse(frame.data) as GuildEvent;
-          } catch {
-            this.#logger.warn("Ignored malformed Guild SSE event", {
-              event: frame.event,
-            });
-
-            continue;
-          }
-
-          await this.#enqueueEventWork(async () => {
-            const savedCursor = await this.#store.cursors.get(EVENT_CURSOR);
-            const currentCursor = savedCursor ? Number(savedCursor) : 0;
-
-            if (parsed.id <= currentCursor) {
-              return;
-            }
-
-            await this.#processEvent(parsed, this.#getSettings());
-            await this.#store.cursors.set(EVENT_CURSOR, String(parsed.id));
-          });
-        }
-      } catch (error) {
-        if (ctrl.signal.aborted || !this.#shouldStream()) {
-          break;
-        }
-
-        this.#logger.warn("Guild SSE stream disconnected", {
-          error: errorMessage(error),
-          retryInMs: backoffMs,
+          return saved === null ? this.#seedEventCursor() : Number(saved);
         });
-      } finally {
+
+        return this.#guild.eventStreamRequest(after);
+      },
+      onConnected: () => {
+        this.#streamConnected = true;
+      },
+      onDisconnected: () => {
         this.#streamConnected = false;
-
-        if (this.#streamAbort === ctrl) {
-          this.#streamAbort = null;
+      },
+      onEvent: async (frame) => {
+        if (!frame.data) {
+          return;
         }
-      }
 
-      if (!this.#shouldStream()) {
-        break;
-      }
+        let parsed: GuildEvent;
 
-      if (openedAt > 0 && Date.now() - openedAt > 60_000) {
-        backoffMs = 2000;
-      }
+        try {
+          parsed = JSON.parse(frame.data) as GuildEvent;
+        } catch {
+          this.#logger.warn("Ignored malformed Guild SSE event", {
+            event: frame.event,
+          });
 
-      await delay(backoffMs, undefined, {
-        ref: false,
-        signal: this.#stopController?.signal,
-      }).catch(() => undefined);
-      backoffMs = Math.min(backoffMs * 2, 60_000);
-    }
+          return;
+        }
+
+        await this.#enqueueEventWork(async () => {
+          const saved = await this.#store.cursors.get(EVENT_CURSOR);
+
+          if (parsed.id <= (saved ? Number(saved) : 0)) {
+            return;
+          }
+
+          if (
+            (await this.#processEvent(parsed, this.#getSettings())) === "retry"
+          ) {
+            throw new Error(
+              `Deferred Guild event #${parsed.id} due to transient delivery failure`,
+            );
+          }
+
+          await this.#store.cursors.set(EVENT_CURSOR, String(parsed.id));
+        });
+      },
+    });
   }
 
-  #ensureEventCursor(): Promise<number> {
-    return this.#enqueueEventWork(async () => {
-      const saved = await this.#store.cursors.get(EVENT_CURSOR);
+  async #seedEventCursor(): Promise<number> {
+    const seed = await this.#guild.listEvents(0, 1);
 
-      if (saved !== null) {
-        return Number(saved);
-      }
+    await this.#store.cursors.set(EVENT_CURSOR, String(seed.latestId));
 
-      const seed = await this.#guild.listEvents(0, 1);
-
-      await this.#store.cursors.set(EVENT_CURSOR, String(seed.latestId));
-
-      return seed.latestId;
-    });
+    return seed.latestId;
   }
 
   #enqueueEventWork<T>(fn: () => Promise<T>): Promise<T> {
@@ -540,97 +510,76 @@ ${summary}
   async #processEvent(
     ev: GuildEvent,
     settings: RuntimeSettings,
-  ): Promise<boolean> {
+  ): Promise<"notified" | "skipped" | "retry"> {
     if (ev.kind !== "member.assigned") {
-      return false;
+      return "skipped";
     }
 
-    const { payload } = ev;
     const subject =
-      typeof payload.subject === "string" ? payload.subject.trim() : "";
+      typeof ev.payload.subject === "string" ? ev.payload.subject.trim() : "";
 
-    if (!subject) {
-      return false;
+    if (
+      !subject ||
+      (ev.payload.onCreate === true && subject === ev.actorSubject)
+    ) {
+      return "skipped";
     }
 
-    const onCreate = payload.onCreate === true;
-
-    if (onCreate && subject === ev.actorSubject) {
-      return false;
-    }
-
-    const roleLabel = payload.role === "leader" ? "负责人" : "成员";
+    const roleLabel = ev.payload.role === "leader" ? "负责人" : "成员";
     const rawTitle =
-      typeof payload.nodeTitle === "string" ? payload.nodeTitle.trim() : "";
+      typeof ev.payload.nodeTitle === "string"
+        ? ev.payload.nodeTitle.trim()
+        : "";
     const title = rawTitle || (ev.nodeId ? `节点 #${ev.nodeId}` : "公会任务");
     const url =
       ev.nodeId && this.#env.guildPublicUrl
         ? `\n${this.#env.guildPublicUrl}/nodes/${ev.nodeId}`
         : "";
-    const assignor = await this.#resolveActorName(ev.actorSubject, subject);
+    const assignor =
+      ev.actorSubject && ev.actorSubject !== subject
+        ? await this.#directory
+            .bySubject(ev.actorSubject)
+            .then((u) => u?.name?.trim() || "")
+            .catch(() => "")
+        : "";
     const text = assignor
       ? `${assignor} 已将你指定为公会任务的${roleLabel}：${title}${url}`
       : `你已被指定为公会任务的${roleLabel}：${title}${url}`;
+    const outcome = await this.#notifySubject(
+      subject,
+      text,
+      settings.bot.botQQ,
+    );
 
-    return this.#notifySubject(subject, text, settings.bot.botQQ);
-  }
-
-  async #resolveActorName(
-    actorSubject: string,
-    targetSubject: string,
-  ): Promise<string> {
-    if (!actorSubject || actorSubject === targetSubject) {
-      return "";
-    }
-
-    try {
-      const actor = await this.#directory.bySubject(actorSubject);
-
-      return actor?.name?.trim() || "";
-    } catch {
-      return "";
-    }
+    return outcome.status === "accepted"
+      ? "notified"
+      : outcome.status === "skipped_no_qq"
+        ? "skipped"
+        : "retry";
   }
 
   async #maybeRunWeeklyReport(settings: RuntimeSettings): Promise<void> {
-    if (
-      !settings.guildAutomation.weeklyReportEnabled ||
-      !settings.guildAutomation.weeklySchedule
-    ) {
+    const { weeklyReportEnabled, weeklySchedule } = settings.guildAutomation;
+
+    if (!weeklyReportEnabled || !weeklySchedule) {
       return;
     }
 
-    const nextKey = "guild_weekly_next_run";
-    const storedNext = await this.#store.cursors.get(nextKey);
+    const storedNext = await this.#store.cursors.get(WEEKLY_NEXT_RUN_CURSOR);
     const now = Date.now();
 
-    if (!storedNext) {
-      const next = computeNextRunAt(
-        settings.guildAutomation.weeklySchedule,
-        now,
-        "Asia/Shanghai",
-      );
-
-      if (next !== null) {
-        await this.#store.cursors.set(nextKey, String(next));
-      }
-
+    if (storedNext && now < Number(storedNext)) {
       return;
     }
 
-    if (now < Number(storedNext)) {
-      return;
+    if (storedNext) {
+      await this.runWeeklyReport(now);
     }
 
-    await this.runWeeklyReport(now);
-    const next = computeNextRunAt(
-      settings.guildAutomation.weeklySchedule,
-      now,
-      "Asia/Shanghai",
-    );
+    const next = computeNextRunAt(weeklySchedule, now, "Asia/Shanghai");
 
     if (next !== null) {
-      await this.#store.cursors.set(nextKey, String(next));
+      await this.#store.cursors.set(WEEKLY_NEXT_RUN_CURSOR, String(next));
     }
   }
 
@@ -638,32 +587,28 @@ ${summary}
     subject: string,
     text: string,
     botQQ: string,
-  ): Promise<boolean> {
-    try {
-      const user = await this.#directory.bySubject(subject);
+  ): Promise<SubjectNotifyOutcome> {
+    const outcome = await notifySubjectByQQ({
+      directory: this.#directory,
+      gateway: this.#gateway,
+      subject,
+      text,
+      botQQ,
+    });
 
-      if (!user?.qq) {
-        this.#logger.warn("Skipped notification: no QQ binding", { subject });
-
-        return false;
-      }
-
-      const chatKey = makeChatKey("private", user.qq);
-
-      await this.#gateway.dispatchUnit(
-        chatKey,
-        { kind: "qq_reply", text },
-        botQQ,
-      );
-
-      return true;
-    } catch (error) {
+    if (outcome.status === "skipped_no_qq") {
+      this.#logger.warn("Skipped notification: no QQ binding", { subject });
+    } else if (
+      outcome.status === "failed" ||
+      outcome.status === "indeterminate"
+    ) {
       this.#logger.warn("Guild notification failed", {
         subject,
-        error: errorMessage(error),
+        outcome: outcome.status,
+        error: outcome.error,
       });
-
-      return false;
     }
+
+    return outcome;
   }
 }

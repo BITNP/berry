@@ -1,99 +1,80 @@
-import type { Selectable } from "kysely";
-
 import type { StickerRecord, StickerStatus } from "../types.ts";
-import type { BerryDatabase } from "./database.ts";
-import type { BerryTables } from "./schema.ts";
+import type { BerryDatabase, SqlRow } from "./db.ts";
+import {
+  SqlWhere,
+  buildSet,
+  mapRow,
+  normalizeTagList,
+  placeholders,
+  uniquePositiveInts,
+} from "./db.ts";
 
-function decodeSticker(
-  row: Selectable<BerryTables["stickers"]>,
-): StickerRecord {
-  let tags: string[] = [];
+const decodeSticker = (row: SqlRow): StickerRecord =>
+  mapRow<StickerRecord>(row, {
+    bool: ["enabled"],
+    strArray: { tags_json: "tags" },
+  });
 
-  try {
-    const parsed = JSON.parse(row.tags_json) as unknown;
+const normalizeReviewer = (raw?: string | null): string | null =>
+  raw?.trim().slice(0, 64) || null;
 
-    if (Array.isArray(parsed)) {
-      tags = parsed
-        .filter((item): item is string => typeof item === "string")
-        .map((item) => item.trim())
-        .filter(Boolean);
-    }
-  } catch {
-    tags = [];
-  }
-
-  return {
-    id: row.id,
-    sha256: row.sha256,
-    filePath: row.file_path,
-    mimeType: row.mime_type,
-    meaning: row.meaning,
-    tags,
-    sourceChatKey: row.source_chat_key,
-    status: row.status as StickerStatus,
-    enabled: Boolean(row.enabled),
-    useCount: row.use_count,
-    reviewedBy: row.reviewed_by,
-    reviewedAt: row.reviewed_at,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function normalizeReviewer(raw?: string | null): string | null {
-  const clean = raw?.trim().slice(0, 64) ?? "";
-
-  return clean || null;
-}
-
-function normalizeTags(tags?: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-
-  for (const raw of tags ?? []) {
-    const clean = raw.trim().slice(0, 24);
-
-    if (clean && !seen.has(clean.toLowerCase())) {
-      seen.add(clean.toLowerCase());
-      out.push(clean);
-    }
-  }
-
-  return out.slice(0, 12);
+export interface CollectStickerInput {
+  sha256: string;
+  filePath: string;
+  mimeType: string;
+  meaning: string;
+  tags: string[];
+  sourceChatKey: string;
+  status: StickerStatus;
+  enabled?: boolean;
+  reviewedBy?: string | null;
+  reviewedAt?: number | null;
 }
 
 export class StickersStore {
-  #database: BerryDatabase;
+  #db: BerryDatabase;
 
   constructor(database: BerryDatabase) {
-    this.#database = database;
+    this.#db = database;
   }
 
   public async count(): Promise<number> {
-    const row = await this.#database.db
-      .selectFrom("stickers")
-      .select((eb) => eb.fn.countAll<number>().as("count"))
-      .executeTakeFirst();
-
-    return Number(row?.count ?? 0);
+    return Number(
+      this.#db.get<{ count: number }>("SELECT COUNT(*) AS count FROM stickers")
+        ?.count ?? 0,
+    );
   }
 
   public async get(id: number): Promise<StickerRecord | null> {
-    const row = await this.#database.db
-      .selectFrom("stickers")
-      .selectAll()
-      .where("id", "=", id)
-      .executeTakeFirst();
+    const row = this.#db.get("SELECT * FROM stickers WHERE id = ?", id);
 
     return row ? decodeSticker(row) : null;
   }
 
+  public async getMany(
+    ids: readonly number[],
+  ): Promise<Map<number, StickerRecord>> {
+    const unique = uniquePositiveInts(ids);
+    const map = new Map<number, StickerRecord>();
+
+    if (unique.length === 0) {
+      return map;
+    }
+
+    for (const row of this.#db.all(
+      `SELECT * FROM stickers WHERE id IN (${placeholders(unique.length)})`,
+      ...unique,
+    )) {
+      const rec = decodeSticker(row);
+
+      map.set(rec.id, rec);
+    }
+
+    return map;
+  }
+
   public async getBySha256(sha256: string): Promise<StickerRecord | null> {
-    const row = await this.#database.db
-      .selectFrom("stickers")
-      .selectAll()
-      .where("sha256", "=", sha256)
-      .executeTakeFirst();
+    const row = this.#db.get("SELECT * FROM stickers WHERE sha256 = ?", sha256);
 
     return row ? decodeSticker(row) : null;
   }
@@ -107,14 +88,10 @@ export class StickersStore {
       return null;
     }
 
-    const rows = await this.#database.db
-      .selectFrom("stickers")
-      .selectAll()
-      .orderBy("updated_at", "desc")
-      .execute();
-
-    for (const row of rows) {
-      if (row.meaning.replaceAll(/\s+/g, "").toLowerCase() === target) {
+    for (const row of this.#db.all(
+      "SELECT * FROM stickers ORDER BY updated_at DESC",
+    )) {
+      if (String(row.meaning).replaceAll(/\s+/g, "").toLowerCase() === target) {
         return decodeSticker(row);
       }
     }
@@ -127,53 +104,49 @@ export class StickersStore {
     enabled?: boolean;
     search?: string;
   }): Promise<StickerRecord[]> {
-    let query = this.#database.db.selectFrom("stickers").selectAll();
-
-    if (filters?.status) {
-      query = query.where("status", "=", filters.status);
-    }
-
-    if (filters?.enabled !== undefined) {
-      query = query.where("enabled", "=", Number(filters.enabled));
-    }
-
-    const rows = await query
-      .orderBy("status", "desc")
-      .orderBy("updated_at", "desc")
-      .execute();
-    const decoded = rows.map(decodeSticker);
+    const w = new SqlWhere()
+      .eq("status", filters?.status)
+      .eq(
+        "enabled",
+        filters?.enabled === undefined ? undefined : Number(filters.enabled),
+      );
+    const decoded = this.#db
+      .all(
+        `SELECT * FROM stickers ${w.sql()} ORDER BY status DESC, updated_at DESC`,
+        ...w.params,
+      )
+      .map(decodeSticker);
     const kw = filters?.search?.trim().toLowerCase() ?? "";
 
-    if (!kw) {
-      return decoded;
-    }
-
-    return decoded.filter(
-      (item) =>
-        item.meaning.toLowerCase().includes(kw) ||
-        item.tags.some((t) => t.toLowerCase().includes(kw)) ||
-        (item.reviewedBy?.toLowerCase().includes(kw) ?? false),
-    );
+    return kw
+      ? decoded.filter(
+          (i) =>
+            i.meaning.toLowerCase().includes(kw) ||
+            i.tags.some((t) => t.toLowerCase().includes(kw)) ||
+            (i.reviewedBy?.toLowerCase().includes(kw) ?? false),
+        )
+      : decoded;
   }
 
-  public async collectIfAbsent(input: {
-    sha256: string;
-    filePath: string;
-    mimeType: string;
-    meaning: string;
-    tags: string[];
-    sourceChatKey: string;
-    status: StickerStatus;
-    enabled?: boolean;
-    reviewedBy?: string | null;
-    reviewedAt?: number | null;
-  }): Promise<{ record: StickerRecord; created: boolean }> {
-    const existing = await this.getBySha256(input.sha256);
-
-    if (existing) {
-      return { record: existing, created: false };
-    }
-
+  public collectIfAbsent(
+    input: CollectStickerInput,
+  ): Promise<{ record: StickerRecord; created: boolean }>;
+  public collectIfAbsent(
+    input: CollectStickerInput,
+    options: { maxCount?: number },
+  ): Promise<{
+    record: StickerRecord | null;
+    created: boolean;
+    limitReached?: boolean;
+  }>;
+  public async collectIfAbsent(
+    input: CollectStickerInput,
+    options?: { maxCount?: number },
+  ): Promise<{
+    record: StickerRecord | null;
+    created: boolean;
+    limitReached?: boolean;
+  }> {
     const now = Date.now();
     const reviewedBy =
       input.status === "approved" ? normalizeReviewer(input.reviewedBy) : null;
@@ -181,42 +154,59 @@ export class StickersStore {
       input.status === "approved" && reviewedBy
         ? (input.reviewedAt ?? now)
         : null;
-    const record = await this.#database.writeTx(async (trx) => {
-      const row = await trx
-        .insertInto("stickers")
-        .values({
-          sha256: input.sha256,
-          file_path: input.filePath,
-          mime_type: input.mimeType,
-          meaning: input.meaning.trim().slice(0, 200),
-          tags_json: JSON.stringify(normalizeTags(input.tags)),
-          source_chat_key: input.sourceChatKey,
-          status: input.status,
-          enabled: Number(input.enabled ?? true),
-          use_count: 0,
-          reviewed_by: reviewedBy,
-          reviewed_at: reviewedAt,
-          created_at: now,
-          updated_at: now,
-        })
-        .onConflict((oc) => oc.column("sha256").doNothing())
-        .returningAll()
-        .executeTakeFirst();
 
-      if (row) {
-        return decodeSticker(row);
+    return this.#db.tx(() => {
+      const existing = this.#db.get(
+        "SELECT * FROM stickers WHERE sha256 = ?",
+        input.sha256,
+      );
+
+      if (existing) {
+        return { record: decodeSticker(existing), created: false };
       }
 
-      const fallback = await trx
-        .selectFrom("stickers")
-        .selectAll()
-        .where("sha256", "=", input.sha256)
-        .executeTakeFirstOrThrow();
+      if (
+        options?.maxCount !== undefined &&
+        Number(
+          this.#db.get<{ count: number }>(
+            "SELECT COUNT(*) AS count FROM stickers",
+          )?.count ?? 0,
+        ) >= options.maxCount
+      ) {
+        return { record: null, created: false, limitReached: true };
+      }
 
-      return decodeSticker(fallback);
+      const inserted = this.#db.get(
+        `INSERT OR IGNORE INTO stickers (sha256, file_path, mime_type, meaning, tags_json, source_chat_key, status, enabled, use_count, reviewed_by, reviewed_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?) RETURNING *`,
+        input.sha256,
+        input.filePath,
+        input.mimeType,
+        input.meaning.trim().slice(0, 200),
+        JSON.stringify(normalizeTagList(input.tags, 24)),
+        input.sourceChatKey,
+        input.status,
+        Number(input.enabled ?? true),
+        reviewedBy,
+        reviewedAt,
+        now,
+        now,
+      );
+
+      if (inserted) {
+        return { record: decodeSticker(inserted), created: true };
+      }
+
+      const fallback = this.#db.get(
+        "SELECT * FROM stickers WHERE sha256 = ?",
+        input.sha256,
+      );
+
+      return {
+        record: fallback ? decodeSticker(fallback) : null,
+        created: false,
+      };
     });
-
-    return { record, created: true };
   }
 
   public async update(
@@ -230,78 +220,57 @@ export class StickersStore {
       reviewedAt?: number | null;
     },
   ): Promise<StickerRecord | null> {
-    const existing = await this.get(id);
+    const existing = this.#db.get<{ status: string }>(
+      "SELECT status FROM stickers WHERE id = ?",
+      id,
+    );
 
     if (!existing) {
       return null;
     }
 
     const now = Date.now();
-    let reviewPatch: {
-      reviewed_by?: string | null;
-      reviewed_at?: number | null;
-    } = {};
+    const fields: Record<string, string | number | null | undefined> = {
+      meaning: patch.meaning?.trim().slice(0, 200),
+      tags_json:
+        patch.tags === undefined
+          ? undefined
+          : JSON.stringify(normalizeTagList(patch.tags, 24)),
+      status: patch.status,
+      enabled: patch.enabled === undefined ? undefined : Number(patch.enabled),
+      updated_at: now,
+    };
 
     if (patch.status === "pending" && existing.status !== "pending") {
-      reviewPatch = { reviewed_by: null, reviewed_at: null };
+      fields.reviewed_by = null;
+      fields.reviewed_at = null;
     } else if (patch.status === "approved" && existing.status !== "approved") {
-      const reviewedBy = normalizeReviewer(patch.reviewedBy);
+      const reviewer = normalizeReviewer(patch.reviewedBy);
 
-      reviewPatch = {
-        reviewed_by: reviewedBy,
-        reviewed_at: reviewedBy ? (patch.reviewedAt ?? now) : null,
-      };
+      fields.reviewed_by = reviewer;
+      fields.reviewed_at = reviewer ? (patch.reviewedAt ?? now) : null;
     }
 
-    return this.#database.writeTx(async (trx) => {
-      const row = await trx
-        .updateTable("stickers")
-        .set({
-          ...(patch.meaning === undefined
-            ? {}
-            : { meaning: patch.meaning.trim().slice(0, 200) }),
-          ...(patch.tags === undefined
-            ? {}
-            : { tags_json: JSON.stringify(normalizeTags(patch.tags)) }),
-          ...(patch.status === undefined ? {} : { status: patch.status }),
-          ...(patch.enabled === undefined
-            ? {}
-            : { enabled: Number(patch.enabled) }),
-          ...reviewPatch,
-          updated_at: now,
-        })
-        .where("id", "=", id)
-        .returningAll()
-        .executeTakeFirst();
+    const set = buildSet(fields);
+    const row = this.#db.get(
+      `UPDATE stickers SET ${set.sql} WHERE id = ? RETURNING *`,
+      ...set.params,
+      id,
+    );
 
-      return row ? decodeSticker(row) : null;
-    });
+    return row ? decodeSticker(row) : null;
   }
 
   public async recordUsage(id: number): Promise<void> {
-    const now = Date.now();
-
-    await this.#database.writeTx(async (trx) => {
-      await trx
-        .updateTable("stickers")
-        .set((eb) => ({
-          use_count: eb("use_count", "+", 1),
-          updated_at: now,
-        }))
-        .where("id", "=", id)
-        .execute();
-    });
+    this.#db.run(
+      "UPDATE stickers SET use_count = use_count + 1, updated_at = ? WHERE id = ?",
+      Date.now(),
+      id,
+    );
   }
 
   public async remove(id: number): Promise<boolean> {
-    return this.#database.writeTx(async (trx) => {
-      const res = await trx
-        .deleteFrom("stickers")
-        .where("id", "=", id)
-        .executeTakeFirst();
-
-      return Number(res.numDeletedRows) > 0;
-    });
+    return this.#db.run("DELETE FROM stickers WHERE id = ?", id).changes > 0;
   }
 
   public async searchApproved(
@@ -313,15 +282,6 @@ export class StickersStore {
     fallback: boolean;
     items: StickerRecord[];
   }> {
-    const rows = await this.#database.db
-      .selectFrom("stickers")
-      .selectAll()
-      .where("status", "=", "approved")
-      .where("enabled", "=", 1)
-      .orderBy("use_count", "asc")
-      .orderBy("updated_at", "desc")
-      .execute();
-    const all = rows.map(decodeSticker);
     const safeLimit = Math.min(24, Math.max(1, limit));
     const tokens = query
       .trim()
@@ -330,14 +290,26 @@ export class StickersStore {
       .filter(Boolean);
 
     if (tokens.length === 0) {
-      return {
-        total: all.length,
-        libraryTotal: all.length,
-        fallback: false,
-        items: all.slice(0, safeLimit),
-      };
+      const libraryTotal = Number(
+        this.#db.get<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM stickers WHERE status = 'approved' AND enabled = 1",
+        )?.count ?? 0,
+      );
+      const items = this.#db
+        .all(
+          "SELECT * FROM stickers WHERE status = 'approved' AND enabled = 1 ORDER BY use_count ASC, updated_at DESC LIMIT ?",
+          safeLimit,
+        )
+        .map(decodeSticker);
+
+      return { total: libraryTotal, libraryTotal, fallback: false, items };
     }
 
+    const all = this.#db
+      .all(
+        "SELECT * FROM stickers WHERE status = 'approved' AND enabled = 1 ORDER BY use_count ASC, updated_at DESC",
+      )
+      .map(decodeSticker);
     const scored = all
       .map((item) => {
         const tagText = item.tags.join(" ").toLowerCase();
@@ -346,25 +318,23 @@ export class StickersStore {
         let score = 0;
 
         for (const token of tokens) {
-          let tokenMatched = false;
+          let hit = false;
 
           if (item.tags.some((t) => t.toLowerCase() === token)) {
             score += 6;
-            tokenMatched = true;
+            hit = true;
           } else if (tagText.includes(token)) {
             score += 3;
-            tokenMatched = true;
+            hit = true;
           }
 
           if (meaningText.includes(token)) {
             score += 3;
-            tokenMatched = true;
+            hit = true;
           }
 
-          if (!tokenMatched && token.length >= 2) {
-            const cjkChars = [...new Set(token.match(/\p{Script=Han}/gu))];
-
-            for (const ch of cjkChars) {
+          if (!hit && token.length >= 2) {
+            for (const ch of new Set(token.match(/\p{Script=Han}/gu))) {
               if (combined.includes(ch)) {
                 score += 1;
               }
@@ -374,7 +344,7 @@ export class StickersStore {
 
         return { item, score };
       })
-      .filter((entry) => entry.score > 0)
+      .filter((e) => e.score > 0)
       .sort(
         (a, b) =>
           b.score - a.score ||

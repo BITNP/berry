@@ -37,20 +37,15 @@ export const defineTool = <S extends TObject>(spec: {
         throw new Error(denied);
       }
 
-      const candidate = Value.Default(
-        spec.parameters,
-        structuredClone(rawArgs),
-      );
-
-      if (!Value.Check(spec.parameters, candidate)) {
-        const details = [...Value.Errors(spec.parameters, candidate)]
+      if (!Value.Check(spec.parameters, rawArgs)) {
+        const details = [...Value.Errors(spec.parameters, rawArgs)]
           .map((err) => `${err.instancePath || "/"} ${err.message}`)
           .join("; ");
 
         throw new Error(`Invalid tool arguments for ${spec.name}: ${details}`);
       }
 
-      return spec.execute(candidate, ctx);
+      return spec.execute(rawArgs, ctx);
     },
   }),
 });
@@ -61,7 +56,5 @@ export const defineToolProvider = (spec: {
   resolve: (ctx: ToolContext) => readonly AgentTool[];
 }): ToolProvider => ({
   kind: "provider",
-  id: spec.id,
-  describe: spec.describe,
-  resolve: spec.resolve,
+  ...spec,
 });

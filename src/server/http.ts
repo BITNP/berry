@@ -1,22 +1,59 @@
+import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
+import { resolve, sep } from "node:path";
+
 import type { H3Event } from "h3";
 import {
   createError,
   getValidatedQuery,
   getValidatedRouterParams,
   readBody,
+  setHeader,
 } from "h3";
+import { lookup } from "mrmime";
 import type { Static, TObject } from "typebox";
 import { Type } from "typebox";
 import * as Value from "typebox/value";
 
+import type { AdminSession } from "../store/index.ts";
 import type { ChatKey, ChatKind } from "../types.ts";
 import { makeChatKey, parseChatKey } from "../utils/chat-key.ts";
+
+export const nonBlankString = Type.String({ minLength: 1, pattern: "\\S" });
+
+export const chatKindSchema = Type.Union([
+  Type.Literal("group"),
+  Type.Literal("private"),
+]);
+
+export const triggerModeSchema = Type.Union([
+  Type.Literal("off"),
+  Type.Literal("mention_only"),
+  Type.Literal("smart_observe"),
+]);
+
+export const reviewStatusSchema = Type.Union([
+  Type.Literal("approved"),
+  Type.Literal("pending"),
+]);
+
+export const idParamSchema = Type.Object({
+  id: Type.Integer({ minimum: 1 }),
+});
+
+export const stringIdParamSchema = Type.Object({
+  id: Type.String({ minLength: 1 }),
+});
+
+const chatKeyParamSchema = Type.Object({
+  chatKey: Type.String({ minLength: 1 }),
+});
 
 function normalizeRecord(
   raw: unknown,
   stripBlankStrings: boolean,
 ): Record<string, unknown> {
-  if (!raw || typeof raw !== "object") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return {};
   }
 
@@ -49,7 +86,7 @@ function validateSchema<S extends TObject>(
   const input = options.normalizeStrings
     ? normalizeRecord(raw, options.normalizeStrings === "strip")
     : raw && typeof raw === "object" && !Array.isArray(raw)
-      ? structuredClone(raw)
+      ? { ...(raw as Record<string, unknown>) }
       : {};
   const defaulted = Value.Default(schema, input);
   const prepared = options.convert
@@ -108,18 +145,6 @@ export async function parseBody<S extends TObject>(
   }
 }
 
-export const idParamSchema = Type.Object({
-  id: Type.Integer({ minimum: 1 }),
-});
-
-const chatKeyParamSchema = Type.Object({
-  chatKey: Type.String({ minLength: 1 }),
-});
-
-export const stringIdParamSchema = Type.Object({
-  id: Type.String({ minLength: 1 }),
-});
-
 export async function parseChatKeyParam(
   event: H3Event,
 ): Promise<{ chatKey: ChatKey; kind: ChatKind; chatId: string }> {
@@ -140,4 +165,44 @@ export async function parseChatKeyParam(
   } catch {
     throw createError({ statusCode: 400, message: "无效的会话标识" });
   }
+}
+
+export function getAdminSession(event: H3Event): AdminSession {
+  const session = event.context.session as AdminSession | undefined;
+
+  if (!session) {
+    throw createError({ statusCode: 401, message: "需要登录管理后台" });
+  }
+
+  return session;
+}
+
+export async function serveAssetFile(
+  event: H3Event,
+  rootDir: string,
+  filePath: string,
+  mimeType: string | undefined,
+  cacheControl: string,
+) {
+  const root = `${resolve(rootDir)}${sep}`;
+  const abs = resolve(filePath);
+
+  if (!abs.startsWith(root)) {
+    throw createError({ statusCode: 403, message: "非法路径访问" });
+  }
+
+  try {
+    await stat(abs);
+  } catch {
+    throw createError({ statusCode: 404, message: "文件已不存在" });
+  }
+
+  setHeader(
+    event,
+    "Content-Type",
+    mimeType || lookup(abs) || "application/octet-stream",
+  );
+  setHeader(event, "Cache-Control", cacheControl);
+
+  return createReadStream(abs);
 }

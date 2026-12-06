@@ -7,7 +7,7 @@ import { hasConsoleAccess } from "../auth.ts";
 export function registerAuthRoutes(router: Router, berry: BerryApp): void {
   router.get(
     "/api/healthz",
-    defineEventHandler(async () => ({
+    defineEventHandler(() => ({
       status: "ok",
       gatewayConfigured: berry.gateway.configured,
       gatewayStreamConnected: berry.gatewayEvents.connected,
@@ -33,14 +33,13 @@ export function registerAuthRoutes(router: Router, berry: BerryApp): void {
     defineEventHandler(async (event) => {
       setHeader(event, "Cache-Control", "no-store");
       const session = await berry.auth.getSession(event);
+      const base = {
+        oidcConfigured: berry.auth.oidcConfigured,
+        devAuthBypass: berry.auth.devBypass,
+      };
 
       if (!session || !hasConsoleAccess(session.permissions)) {
-        return {
-          state: "anonymous",
-          user: null,
-          oidcConfigured: berry.auth.oidcConfigured,
-          devAuthBypass: berry.auth.devBypass,
-        };
+        return { state: "anonymous", user: null, ...base };
       }
 
       return {
@@ -53,8 +52,7 @@ export function registerAuthRoutes(router: Router, berry: BerryApp): void {
           permissions: session.permissions,
         },
         csrfToken: session.csrfToken,
-        oidcConfigured: berry.auth.oidcConfigured,
-        devAuthBypass: berry.auth.devBypass,
+        ...base,
       };
     }),
   );

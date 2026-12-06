@@ -21,20 +21,6 @@ export interface BunkoDocumentView {
   version: number;
 }
 
-export interface BunkoAliasView {
-  id: string;
-  name: string;
-  folderId: string;
-  target: {
-    documentId: string;
-    title: string;
-    targetDeleted: boolean;
-    accessible: boolean;
-    folderId: string | null;
-  };
-  updatedAt: string;
-}
-
 export interface BunkoCrumb {
   id: string | null;
   name: string;
@@ -45,7 +31,19 @@ export interface BunkoListing {
   breadcrumb: BunkoCrumb[];
   folders: BunkoFolderView[];
   documents: BunkoDocumentView[];
-  aliases: BunkoAliasView[];
+  aliases: {
+    id: string;
+    name: string;
+    folderId: string;
+    target: {
+      documentId: string;
+      title: string;
+      targetDeleted: boolean;
+      accessible: boolean;
+      folderId: string | null;
+    };
+    updatedAt: string;
+  }[];
 }
 
 export interface BunkoDocumentContent {
@@ -56,16 +54,14 @@ export interface BunkoDocumentContent {
   stale: boolean;
 }
 
-export interface BunkoAccessRule {
-  principalType: string;
-  principalId: string;
-  permission: string;
-  label?: string;
-}
-
 export interface BunkoDocumentAccess {
   custom: boolean;
-  rules: BunkoAccessRule[];
+  rules: {
+    principalType: string;
+    principalId: string;
+    permission: string;
+    label?: string;
+  }[];
   isPublic: boolean;
   isPrivate: boolean;
   folderId: string | null;
@@ -89,6 +85,8 @@ export class BunkoApiError extends Error {
     this.code = code;
   }
 }
+
+const FOLDER_BFS_CONCURRENCY = 6;
 
 export class BunkoClient {
   #apiUrl: string;
@@ -116,6 +114,7 @@ export class BunkoClient {
       retry: 0,
       headers: {
         Accept: "application/json",
+        ...(this.#apiKey ? { Authorization: `Bearer ${this.#apiKey}` } : {}),
       },
     });
   }
@@ -125,24 +124,19 @@ export class BunkoClient {
   }
 
   public docUrl(docId: string): string {
-    if (!this.#publicUrl || !docId) {
-      return "";
-    }
-
-    return `${this.#publicUrl}/${this.#workspaceSlug}/doc/${encodeURIComponent(docId)}`;
+    return this.#publicUrl && docId
+      ? `${this.#publicUrl}/${this.#workspaceSlug}/doc/${encodeURIComponent(docId)}`
+      : "";
   }
 
   public workspaceUrl(): string {
-    if (!this.#publicUrl) {
-      return "";
-    }
-
-    return `${this.#publicUrl}/${this.#workspaceSlug}`;
+    return this.#publicUrl ? `${this.#publicUrl}/${this.#workspaceSlug}` : "";
   }
 
   public async listTree(folderId?: string | null): Promise<BunkoListing> {
-    const query = folderId?.trim() ? { folderId: folderId.trim() } : undefined;
-    const raw = await this.#request<Partial<BunkoListing>>("/tree", { query });
+    const raw = await this.#request<Partial<BunkoListing>>("/tree", {
+      query: folderId?.trim() ? { folderId: folderId.trim() } : undefined,
+    });
 
     return {
       folder: raw.folder ?? null,
@@ -155,65 +149,75 @@ export class BunkoClient {
 
   public async listAllFolders(maxFolders = 200): Promise<BunkoFolderSummary[]> {
     const result: BunkoFolderSummary[] = [];
-    const queue: { id: string | null; prefix: string }[] = [
+    let frontier: { id: string | null; prefix: string }[] = [
       { id: null, prefix: "" },
     ];
 
-    while (queue.length > 0 && result.length < maxFolders) {
-      const current = queue.shift()!;
-      const listing = await this.listTree(current.id);
+    while (frontier.length > 0 && result.length < maxFolders) {
+      const nextFrontier: { id: string | null; prefix: string }[] = [];
 
-      for (const folder of listing.folders) {
-        const path = current.prefix
-          ? `${current.prefix}/${folder.name}`
-          : folder.name;
+      for (
+        let i = 0;
+        i < frontier.length && result.length < maxFolders;
+        i += FOLDER_BFS_CONCURRENCY
+      ) {
+        const batch = frontier.slice(i, i + FOLDER_BFS_CONCURRENCY);
+        const listings = await Promise.all(
+          batch.map((item) => this.listTree(item.id)),
+        );
 
-        result.push({
-          id: folder.id,
-          name: folder.name,
-          path,
-          isPrivate: folder.isPrivate,
-        });
-        queue.push({ id: folder.id, prefix: path });
+        for (let j = 0; j < batch.length && result.length < maxFolders; j++) {
+          const { prefix } = batch[j]!;
 
-        if (result.length >= maxFolders) {
-          break;
+          for (const folder of listings[j]!.folders) {
+            const path = prefix ? `${prefix}/${folder.name}` : folder.name;
+
+            result.push({
+              id: folder.id,
+              name: folder.name,
+              path,
+              isPrivate: folder.isPrivate,
+            });
+            nextFrontier.push({ id: folder.id, prefix: path });
+            if (result.length >= maxFolders) {
+              break;
+            }
+          }
         }
       }
+
+      frontier = nextFrontier;
     }
 
     return result;
   }
 
   public async getBreadcrumb(documentId: string): Promise<BunkoCrumb[]> {
-    const res = await this.#request<{ breadcrumb?: BunkoCrumb[] }>(
-      "/tree/path",
-      {
-        query: { documentId },
-      },
+    return (
+      (
+        await this.#request<{ breadcrumb?: BunkoCrumb[] }>("/tree/path", {
+          query: { documentId },
+        })
+      ).breadcrumb ?? []
     );
-
-    return res.breadcrumb ?? [];
   }
 
   public async getDocument(documentId: string): Promise<BunkoDocumentView> {
-    const res = await this.#request<{ document: BunkoDocumentView }>(
-      `/documents/${encodeURIComponent(documentId)}`,
-    );
-
-    return res.document;
+    return (
+      await this.#request<{ document: BunkoDocumentView }>(
+        `/documents/${encodeURIComponent(documentId)}`,
+      )
+    ).document;
   }
 
   public getContent(documentId: string): Promise<BunkoDocumentContent> {
-    return this.#request<BunkoDocumentContent>(
+    return this.#request(
       `/documents/${encodeURIComponent(documentId)}/content`,
     );
   }
 
   public getDocumentAccess(documentId: string): Promise<BunkoDocumentAccess> {
-    return this.#request<BunkoDocumentAccess>(
-      `/documents/${encodeURIComponent(documentId)}/access`,
-    );
+    return this.#request(`/documents/${encodeURIComponent(documentId)}/access`);
   }
 
   public async createDocument(input: {
@@ -221,9 +225,7 @@ export class BunkoClient {
     folderId?: string | null;
     markdown?: string;
   }): Promise<BunkoDocumentView> {
-    const body: Record<string, unknown> = {
-      title: input.title.trim(),
-    };
+    const body: Record<string, unknown> = { title: input.title.trim() };
 
     if (input.folderId?.trim()) {
       body.folderId = input.folderId.trim();
@@ -233,15 +235,12 @@ export class BunkoClient {
       body.markdown = input.markdown;
     }
 
-    const res = await this.#request<{ document: BunkoDocumentView }>(
-      "/documents",
-      {
+    return (
+      await this.#request<{ document: BunkoDocumentView }>("/documents", {
         method: "POST",
         body,
-      },
-    );
-
-    return res.document;
+      })
+    ).document;
   }
 
   public appendContent(
@@ -249,13 +248,11 @@ export class BunkoClient {
     markdown: string,
     idempotencyKey: string,
   ): Promise<{ version: number }> {
-    return this.#request<{ version: number }>(
+    return this.#request(
       `/documents/${encodeURIComponent(documentId)}/content/append`,
       {
         method: "POST",
-        headers: {
-          "Idempotency-Key": idempotencyKey.trim(),
-        },
+        headers: { "Idempotency-Key": idempotencyKey.trim() },
         body: { markdown },
       },
     );
@@ -264,12 +261,9 @@ export class BunkoClient {
   public deleteDocument(
     documentId: string,
   ): Promise<{ deleted: boolean; hard: boolean }> {
-    return this.#request<{ deleted: boolean; hard: boolean }>(
-      `/documents/${encodeURIComponent(documentId)}`,
-      {
-        method: "DELETE",
-      },
-    );
+    return this.#request(`/documents/${encodeURIComponent(documentId)}`, {
+      method: "DELETE",
+    });
   }
 
   public async canStandardUserRead(
@@ -287,32 +281,19 @@ export class BunkoClient {
     }
 
     if (access.custom) {
-      const memberAllRules = access.rules.filter(
-        (rule) => rule.principalType === "member" && rule.principalId === "all",
+      const rules = access.rules.filter(
+        (r) => r.principalType === "member" && r.principalId === "all",
       );
 
-      if (memberAllRules.some((rule) => rule.permission === "deny")) {
-        return false;
-      }
-
-      return memberAllRules.length > 0;
+      return rules.length > 0 && !rules.some((r) => r.permission === "deny");
     }
 
-    const crumbs = await this.getBreadcrumb(documentId);
+    const folderIds = (await this.getBreadcrumb(documentId))
+      .map((c) => c.id)
+      .filter((id): id is string => Boolean(id));
+    const folders = await Promise.all(folderIds.map((id) => this.listTree(id)));
 
-    for (const crumb of crumbs) {
-      if (!crumb.id) {
-        continue;
-      }
-
-      const folderListing = await this.listTree(crumb.id);
-
-      if (folderListing.folder?.isPrivate) {
-        return false;
-      }
-    }
-
-    return true;
+    return !folders.some((listing) => listing.folder?.isPrivate);
   }
 
   public async publishOrAppend(input: {
@@ -348,9 +329,8 @@ export class BunkoClient {
         throw error;
       }
 
-      const listing = await this.listTree(folderId);
       const needle = input.title.trim().toLowerCase();
-      const existing = listing.documents.find(
+      const existing = (await this.listTree(folderId)).documents.find(
         (doc) => doc.title.trim().toLowerCase() === needle,
       );
 
@@ -392,10 +372,7 @@ export class BunkoClient {
     const res = await this.#api.raw<T>(path, {
       method: options.method ?? "GET",
       query: options.query,
-      headers: {
-        Authorization: `Bearer ${this.#apiKey}`,
-        ...options.headers,
-      },
+      headers: options.headers,
       body: options.body,
       ignoreResponseError: true,
     });
@@ -403,11 +380,12 @@ export class BunkoClient {
     if (!res.ok) {
       const errBody = res._data as
         { code?: string; message?: string; error?: string } | undefined;
-      const code = errBody?.code ?? `http_${res.status}`;
-      const message =
-        errBody?.message ?? errBody?.error ?? `Bunko API HTTP ${res.status}`;
 
-      throw new BunkoApiError(res.status, code, message);
+      throw new BunkoApiError(
+        res.status,
+        errBody?.code ?? `http_${res.status}`,
+        errBody?.message ?? errBody?.error ?? `Bunko API HTTP ${res.status}`,
+      );
     }
 
     return res._data as T;

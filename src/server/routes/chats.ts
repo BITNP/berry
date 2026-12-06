@@ -3,26 +3,22 @@ import { createError, defineEventHandler } from "h3";
 import { Type } from "typebox";
 
 import type { BerryApp } from "../../app.ts";
-import { parseBody, parseChatKeyParam, parseQuery } from "../http.ts";
+import {
+  chatKindSchema,
+  getAdminSession,
+  nonBlankString,
+  parseBody,
+  parseChatKeyParam,
+  parseQuery,
+  triggerModeSchema,
+} from "../http.ts";
 import { summarizeMessageTraces } from "../traces.ts";
-
-const nonBlankString = Type.String({ minLength: 1, pattern: "\\S" });
-
-const triggerModeSchema = Type.Union([
-  Type.Literal("off"),
-  Type.Literal("mention_only"),
-  Type.Literal("smart_observe"),
-]);
-
-const chatKindSchema = Type.Union([
-  Type.Literal("group"),
-  Type.Literal("private"),
-]);
 
 const messagesQuerySchema = Type.Object({
   search: Type.Optional(Type.String()),
-  limit: Type.Integer({ minimum: 1, default: 80 }),
+  limit: Type.Integer({ minimum: 1, maximum: 200, default: 80 }),
   beforeId: Type.Optional(Type.Integer({ minimum: 1 })),
+  afterId: Type.Optional(Type.Integer({ minimum: 1 })),
 });
 
 const createChatBodySchema = Type.Object({
@@ -40,39 +36,20 @@ const patchChatBodySchema = Type.Object({
   stylePrompt: Type.Optional(Type.String({ maxLength: 600 })),
 });
 
-const backfillBodySchema = Type.Object({
-  count: Type.Integer({ minimum: 1, maximum: 500, default: 200 }),
-});
-
-const digestBodySchema = Type.Object({
-  lookbackHours: Type.Number({ minimum: 1, default: 24 }),
-});
-
-const injectBodySchema = Type.Object({
-  content: nonBlankString,
-});
-
 export function registerChatRoutes(router: Router, berry: BerryApp): void {
   router.get(
     "/api/admin/chats",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const chats = await berry.store.chats.list();
-
-      return { items: chats };
-    }),
+    defineEventHandler(async () => ({ items: await berry.store.chats.list() })),
   );
 
   router.post(
     "/api/admin/chats",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const body = await parseBody(
         event,
         createChatBodySchema,
         "请填写有效的会话类型和号码",
       );
-
       const chatId = body.chatId.trim();
       const title =
         body.title?.trim() ||
@@ -93,18 +70,20 @@ export function registerChatRoutes(router: Router, berry: BerryApp): void {
 
   router.post(
     "/api/admin/chats/sync",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
+    defineEventHandler(async () => {
       const groups = await berry.gateway.getGroupList();
+      const enabled = berry.settings.policy.groupDefaultMode !== "off";
+      const triggerMode = berry.settings.policy.groupDefaultMode;
 
-      for (const group of groups) {
-        await berry.store.chats.ensure("group", String(group.group_id), {
-          title: group.group_name,
-          enabled: berry.settings.policy.groupDefaultMode !== "off",
-          triggerMode: berry.settings.policy.groupDefaultMode,
-        });
-      }
-
+      await Promise.all(
+        groups.map((group) =>
+          berry.store.chats.ensure("group", String(group.group_id), {
+            title: group.group_name,
+            enabled,
+            triggerMode,
+          }),
+        ),
+      );
       await berry.gateway.backfillEmptyChatTitles();
 
       return {
@@ -117,36 +96,40 @@ export function registerChatRoutes(router: Router, berry: BerryApp): void {
   router.patch(
     "/api/admin/chats/:chatKey",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { chatKey } = await parseChatKeyParam(event);
-      const body = await parseBody(event, patchChatBodySchema);
 
-      return berry.store.chats.update(chatKey, body);
+      return berry.store.chats.update(
+        chatKey,
+        await parseBody(event, patchChatBodySchema),
+      );
     }),
   );
 
   router.post(
     "/api/admin/chats/:chatKey/style/generate",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { chatKey } = await parseChatKeyParam(event);
-      const chat = await berry.social.distillChatStyle(chatKey);
 
-      return { ok: true, chat };
+      return { ok: true, chat: await berry.social.distillChatStyle(chatKey) };
     }),
   );
 
   router.get(
     "/api/admin/chats/:chatKey/messages",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { chatKey } = await parseChatKeyParam(event);
       const query = await parseQuery(event, messagesQuerySchema);
-      const items = await berry.store.messages.search(chatKey, {
-        query: query.search,
-        limit: query.limit,
-        beforeId: query.beforeId,
-      });
+      const items = query.search
+        ? await berry.store.messages.search(chatKey, {
+            query: query.search,
+            limit: query.limit,
+            beforeId: query.beforeId,
+          })
+        : await berry.store.messages.recent(chatKey, query.limit, {
+            beforeId: query.beforeId,
+            afterId: query.afterId,
+            includeRecalled: true,
+          });
 
       const [assetMap, reactionMap] = await Promise.all([
         berry.store.assets.listForMessages(items.map((m) => m.id)),
@@ -181,7 +164,6 @@ export function registerChatRoutes(router: Router, berry: BerryApp): void {
   router.post(
     "/api/admin/chats/:chatKey/backfill",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { kind, chatId } = await parseChatKeyParam(event);
 
       if (!berry.gateway.configured) {
@@ -191,7 +173,12 @@ export function registerChatRoutes(router: Router, berry: BerryApp): void {
         });
       }
 
-      const { count } = await parseBody(event, backfillBodySchema);
+      const { count } = await parseBody(
+        event,
+        Type.Object({
+          count: Type.Integer({ minimum: 1, maximum: 500, default: 200 }),
+        }),
+      );
       const result = await berry.gateway.syncChatHistory(kind, chatId, {
         count,
         mode: "latest",
@@ -211,7 +198,6 @@ export function registerChatRoutes(router: Router, berry: BerryApp): void {
   router.post(
     "/api/admin/chats/:chatKey/digest",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { kind, chatId } = await parseChatKeyParam(event);
 
       if (kind !== "group") {
@@ -221,7 +207,12 @@ export function registerChatRoutes(router: Router, berry: BerryApp): void {
         });
       }
 
-      const { lookbackHours } = await parseBody(event, digestBodySchema);
+      const { lookbackHours } = await parseBody(
+        event,
+        Type.Object({
+          lookbackHours: Type.Number({ minimum: 1, default: 24 }),
+        }),
+      );
 
       await berry.scheduler.enqueueDigestNow(chatId, lookbackHours);
 
@@ -232,11 +223,11 @@ export function registerChatRoutes(router: Router, berry: BerryApp): void {
   router.post(
     "/api/admin/chats/:chatKey/inject",
     defineEventHandler(async (event) => {
-      const session = await berry.auth.requireAdmin(event);
+      const session = getAdminSession(event);
       const { chatKey, kind, chatId } = await parseChatKeyParam(event);
       const { content } = await parseBody(
         event,
-        injectBodySchema,
+        Type.Object({ content: nonBlankString }),
         "请输入指令内容",
       );
 
@@ -262,25 +253,19 @@ export function registerChatRoutes(router: Router, berry: BerryApp): void {
 
   router.get(
     "/api/admin/users",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
+    defineEventHandler(async () => {
       const [speakers, chats, userMemories] = await Promise.all([
         berry.store.messages.listKnownUsers(300),
         berry.store.chats.list(),
         berry.store.memories.list({ scope: "user" }),
       ]);
-
-      const byId = new Map<string, string>();
-
-      for (const s of speakers) {
-        byId.set(s.userId, s.name);
-      }
+      const byId = new Map<string, string>(
+        speakers.map((s) => [s.userId, s.name]),
+      );
 
       for (const c of chats) {
         if (c.kind === "private" && c.chatId) {
-          const existing = byId.get(c.chatId);
-
-          if (!existing && c.title.trim()) {
+          if (!byId.get(c.chatId) && c.title.trim()) {
             byId.set(c.chatId, c.title.trim());
           } else if (!byId.has(c.chatId)) {
             byId.set(c.chatId, "");

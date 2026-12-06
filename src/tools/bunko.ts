@@ -3,329 +3,254 @@ import { createHash } from "node:crypto";
 import { Type } from "typebox";
 
 import type { BunkoDocumentView } from "../bunko/client.ts";
-import { isAdmin, requireAdmin } from "./access.ts";
 import { defineTool } from "./define.ts";
-import type { Tool, ToolContext } from "./types.ts";
+import type { ToolContext } from "./types.ts";
+import { isAdmin, requireAdmin } from "./types.ts";
 
-async function isDocVisibleToActor(
-  ctx: ToolContext,
-  doc: BunkoDocumentView,
-): Promise<boolean> {
-  if (isAdmin(ctx.actor)) {
-    return true;
-  }
+const isDocVisible = (ctx: ToolContext, doc: BunkoDocumentView) =>
+  isAdmin(ctx.actor) || doc.isPublic
+    ? Promise.resolve(true)
+    : ctx.actor.role === "guest" || doc.isPrivate
+      ? Promise.resolve(false)
+      : ctx.services.bunko.canStandardUserRead(doc.id, true);
 
-  if (doc.isPublic) {
-    return true;
-  }
-
-  if (ctx.actor.role === "guest" || doc.isPrivate) {
-    return false;
-  }
-
-  return ctx.services.bunko.canStandardUserRead(doc.id, true);
-}
-
-export const bunkoListTreeTool = defineTool({
-  name: "bunko_list_tree",
+export const bunkoReadTool = defineTool({
+  name: "bunko_read",
   description:
-    "浏览 Bunko 云文档目录树或按标题关键词查找文档（不传 folderId 表示工作区根目录；传 query 或 recursive=true 可递归检索）。普通权限仅可见公开文档或允许全员可读的非私密文档。",
+    "查阅 Bunko 知识库：action=list（浏览目录树或按 query 递归搜标题，不传 folderId 为根目录）、read（按 documentId 分段读 Markdown 正文，可选 startLine/endLine）。普通权限仅可见公开或允许全员可读的非私密文档。",
+  available: (s) => s.bunko.enabled,
   parameters: Type.Object(
     {
+      action: Type.Union([Type.Literal("list"), Type.Literal("read")]),
       folderId: Type.Optional(Type.String()),
       query: Type.Optional(Type.String()),
       recursive: Type.Optional(Type.Boolean()),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
-    },
-    { additionalProperties: false },
-  ),
-  execute: async (args, ctx) => {
-    const { bunko } = ctx.services;
-    const privileged = isAdmin(ctx.actor);
-    const kw = args.query?.trim().toLowerCase() ?? "";
-    const recursive = Boolean(args.recursive) || Boolean(kw);
-    const limit = args.limit ?? 50;
-    const rootFolderId = args.folderId?.trim() || null;
-
-    if (!recursive) {
-      const listing = await bunko.listTree(rootFolderId);
-
-      if (!privileged && listing.folder?.isPrivate) {
-        throw new Error("该目录为私密目录，普通权限无权访问");
-      }
-
-      if (!privileged && rootFolderId) {
-        for (const crumb of listing.breadcrumb) {
-          if (!crumb.id || crumb.id === rootFolderId) {
-            continue;
-          }
-
-          const parentListing = await bunko.listTree(crumb.id);
-
-          if (parentListing.folder?.isPrivate) {
-            throw new Error("该目录位于私密目录树下，普通权限无权访问");
-          }
-        }
-      }
-
-      const folders = listing.folders
-        .filter((f) => privileged || !f.isPrivate)
-        .map((f) => ({
-          id: f.id,
-          name: f.name,
-          isPrivate: f.isPrivate,
-        }));
-      const visibleDocs = [];
-
-      for (const doc of listing.documents) {
-        if (await isDocVisibleToActor(ctx, doc)) {
-          visibleDocs.push({
-            id: doc.id,
-            title: doc.title,
-            folderId: doc.folderId,
-            isPublic: doc.isPublic,
-            isPrivate: doc.isPrivate,
-            version: doc.version,
-            updatedAt: doc.updatedAt,
-            url: bunko.docUrl(doc.id),
-          });
-        }
-      }
-
-      return {
-        folder: listing.folder
-          ? {
-              id: listing.folder.id,
-              name: listing.folder.name,
-              isPrivate: listing.folder.isPrivate,
-            }
-          : null,
-        breadcrumb: listing.breadcrumb.map((c) => c.name),
-        folders,
-        documents: visibleDocs.slice(0, limit),
-      };
-    }
-
-    const queue: { id: string | null; path: string }[] = [
-      { id: rootFolderId, path: "" },
-    ];
-    const folders: {
-      id: string;
-      name: string;
-      path: string;
-      isPrivate: boolean;
-    }[] = [];
-    const documents: {
-      id: string;
-      title: string;
-      folderPath: string;
-      folderId: string | null;
-      isPublic: boolean;
-      version: number;
-      updatedAt: string;
-      url: string;
-    }[] = [];
-    let scannedFolders = 0;
-
-    while (
-      queue.length > 0 &&
-      scannedFolders < 80 &&
-      documents.length < limit
-    ) {
-      const current = queue.shift()!;
-
-      scannedFolders++;
-      const listing = await bunko.listTree(current.id);
-
-      if (!privileged && listing.folder?.isPrivate) {
-        if (current.id === rootFolderId && rootFolderId !== null) {
-          throw new Error("该目录为私密目录，普通权限无权访问");
-        }
-
-        continue;
-      }
-
-      const currentPath =
-        current.path ||
-        listing.breadcrumb
-          .filter((c) => c.id !== null)
-          .map((c) => c.name)
-          .join("/");
-
-      for (const folder of listing.folders) {
-        if (!privileged && folder.isPrivate) {
-          continue;
-        }
-
-        const nextPath = currentPath
-          ? `${currentPath}/${folder.name}`
-          : folder.name;
-
-        if (!kw || folder.name.toLowerCase().includes(kw)) {
-          folders.push({
-            id: folder.id,
-            name: folder.name,
-            path: nextPath,
-            isPrivate: folder.isPrivate,
-          });
-        }
-
-        queue.push({ id: folder.id, path: nextPath });
-      }
-
-      for (const doc of listing.documents) {
-        if (documents.length >= limit) {
-          break;
-        }
-
-        if (kw && !doc.title.toLowerCase().includes(kw)) {
-          continue;
-        }
-
-        if (!(await isDocVisibleToActor(ctx, doc))) {
-          continue;
-        }
-
-        documents.push({
-          id: doc.id,
-          title: doc.title,
-          folderPath: currentPath || "/",
-          folderId: doc.folderId,
-          isPublic: doc.isPublic,
-          version: doc.version,
-          updatedAt: doc.updatedAt,
-          url: bunko.docUrl(doc.id),
-        });
-      }
-    }
-
-    return {
-      query: kw || null,
-      folders: folders.slice(0, limit),
-      documents,
-    };
-  },
-});
-
-export const bunkoReadDocumentTool = defineTool({
-  name: "bunko_read_document",
-  description:
-    "读取指定 Bunko 云文档的元信息、路径和 Markdown 正文（可按行号分段读取）。普通权限仅可读取公开文档或允许全员可读的非私密文档。",
-  parameters: Type.Object(
-    {
-      documentId: Type.String({ minLength: 1 }),
+      documentId: Type.Optional(Type.String({ minLength: 1 })),
       startLine: Type.Optional(Type.Integer({ minimum: 1 })),
       endLine: Type.Optional(Type.Integer({ minimum: 1 })),
     },
     { additionalProperties: false },
   ),
   execute: async (args, ctx) => {
-    const { bunko } = ctx.services;
-    const docId = args.documentId.trim();
+    const { bunko, shortlink } = ctx.services;
+    const privileged = isAdmin(ctx.actor);
 
-    if (!isAdmin(ctx.actor)) {
-      const allowed = await bunko.canStandardUserRead(
-        docId,
-        ctx.actor.role !== "guest",
-      );
+    if (args.action === "read") {
+      const docId = args.documentId?.trim() ?? "";
 
-      if (!allowed) {
+      if (!docId) {
+        throw new Error("read 必须提供 documentId");
+      }
+
+      if (
+        !privileged &&
+        !(await bunko.canStandardUserRead(docId, ctx.actor.role !== "guest"))
+      ) {
         throw new Error(
           "该 Bunko 文档为私密或受限文档，普通权限仅可查阅公开或允许全员可读的非私密文档",
         );
       }
-    }
 
-    const [doc, breadcrumb, content] = await Promise.all([
-      bunko.getDocument(docId),
-      bunko.getBreadcrumb(docId),
-      bunko.getContent(docId),
-    ]);
-    const lines = content.markdown ? content.markdown.split("\n") : [];
-    const start = Math.max(1, args.startLine ?? 1);
-    const end = Math.min(
-      lines.length,
-      Math.max(start, args.endLine ?? start + 199),
-      start + 399,
-    );
-    const excerpt =
-      lines.length > 0
-        ? lines
-            .slice(start - 1, end)
-            .map((line, idx) => `${start + idx}: ${line}`)
-            .join("\n")
-        : "";
+      const rawUrl = bunko.docUrl(docId);
+      const [doc, breadcrumb, content, url] = await Promise.all([
+        bunko.getDocument(docId),
+        bunko.getBreadcrumb(docId),
+        bunko.getContent(docId),
+        shortlink.shortenOrFallback(rawUrl),
+      ]);
+      const lines = content.markdown ? content.markdown.split("\n") : [];
+      const start = Math.max(1, args.startLine ?? 1);
+      const end = Math.min(
+        lines.length,
+        Math.max(start, args.endLine ?? start + 199),
+        start + 399,
+      );
 
-    const rawUrl = bunko.docUrl(doc.id);
-    const url = await ctx.services.shortlink.shortenOrFallback(rawUrl);
-
-    return {
-      id: doc.id,
-      title: doc.title,
-      url,
-      ...(url === rawUrl ? {} : { originalUrl: rawUrl }),
-      breadcrumb: breadcrumb.map((c) => c.name),
-      isPublic: doc.isPublic,
-      isPrivate: doc.isPrivate,
-      version: content.version,
-      headVersion: content.headVersion,
-      materialized: content.materialized,
-      stale: content.stale,
-      totalLines: lines.length,
-      startLine: lines.length > 0 ? start : 0,
-      endLine: lines.length > 0 ? end : 0,
-      content: excerpt,
-    };
-  },
-});
-
-export const bunkoCreateDocumentTool = defineTool({
-  name: "bunko_create_document",
-  description:
-    "在 Bunko 云文档中新建一篇文档并可选写入初始 Markdown 正文（仅管理员或网协管理层可用）。正文须为标准 GFM Markdown 且 <= 128 KiB，禁止原始 HTML 标签、图片节点或公式节点。",
-  mutating: true,
-  guard: requireAdmin("在 Bunko 云文档创建文档"),
-  parameters: Type.Object(
-    {
-      title: Type.String({ minLength: 1, maxLength: 200 }),
-      folderId: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-      markdown: Type.Optional(Type.String()),
-    },
-    { additionalProperties: false },
-  ),
-  execute: async (args, ctx) => {
-    const doc = await ctx.services.bunko.createDocument({
-      title: args.title,
-      folderId: args.folderId,
-      markdown: args.markdown,
-    });
-    const rawUrl = ctx.services.bunko.docUrl(doc.id);
-    const url = await ctx.services.shortlink.shortenOrFallback(rawUrl);
-
-    return {
-      mutated: true,
-      document: {
+      return {
         id: doc.id,
         title: doc.title,
-        folderId: doc.folderId,
-        version: doc.version,
         url,
         ...(url === rawUrl ? {} : { originalUrl: rawUrl }),
-      },
-    };
+        breadcrumb: breadcrumb.map((c) => c.name),
+        isPublic: doc.isPublic,
+        isPrivate: doc.isPrivate,
+        version: content.version,
+        headVersion: content.headVersion,
+        materialized: content.materialized,
+        stale: content.stale,
+        totalLines: lines.length,
+        startLine: lines.length > 0 ? start : 0,
+        endLine: lines.length > 0 ? end : 0,
+        content: lines
+          .slice(start - 1, end)
+          .map((line, i) => `${start + i}: ${line}`)
+          .join("\n"),
+      };
+    }
+
+    const kw = args.query?.trim().toLowerCase() ?? "";
+    const recursive = Boolean(args.recursive) || Boolean(kw);
+    const limit = args.limit ?? 50;
+    const rootId = args.folderId?.trim() || null;
+    const maxFolders = recursive ? 80 : 1;
+    const queue: { id: string | null; path: string }[] = [
+      { id: rootId, path: "" },
+    ];
+    const folders: {
+      id: string;
+      name: string;
+      path?: string;
+      isPrivate: boolean;
+    }[] = [];
+    const documents: Record<string, unknown>[] = [];
+    let rootMeta: {
+      folder: { id: string; name: string; isPrivate: boolean } | null;
+      breadcrumb: string[];
+    } | null = null;
+    let scanned = 0;
+
+    while (
+      queue.length > 0 &&
+      scanned < maxFolders &&
+      documents.length < limit
+    ) {
+      const batch = queue.splice(0, Math.min(6, maxFolders - scanned));
+
+      scanned += batch.length;
+      const results = await Promise.all(
+        batch.map(async (item) => ({
+          item,
+          listing: await bunko.listTree(item.id),
+        })),
+      );
+
+      for (const { item, listing } of results) {
+        const isRoot = item.id === rootId;
+
+        if (!privileged && listing.folder?.isPrivate) {
+          if (isRoot && rootId !== null) {
+            throw new Error("该目录为私密目录，普通权限无权访问");
+          }
+
+          continue;
+        }
+
+        if (!privileged && isRoot && rootId) {
+          const ancestors = listing.breadcrumb
+            .map((c) => c.id)
+            .filter((id): id is string => Boolean(id) && id !== rootId);
+          const parents = await Promise.all(
+            ancestors.map((id) => bunko.listTree(id)),
+          );
+
+          if (parents.some((p) => p.folder?.isPrivate)) {
+            throw new Error("该目录位于私密目录树下，普通权限无权访问");
+          }
+        }
+
+        if (isRoot && !recursive) {
+          rootMeta = {
+            folder: listing.folder
+              ? {
+                  id: listing.folder.id,
+                  name: listing.folder.name,
+                  isPrivate: listing.folder.isPrivate,
+                }
+              : null,
+            breadcrumb: listing.breadcrumb.map((c) => c.name),
+          };
+        }
+
+        const currentPath =
+          item.path ||
+          listing.breadcrumb
+            .filter((c) => c.id !== null)
+            .map((c) => c.name)
+            .join("/");
+
+        for (const f of listing.folders) {
+          if (!privileged && f.isPrivate) {
+            continue;
+          }
+
+          const nextPath = currentPath ? `${currentPath}/${f.name}` : f.name;
+
+          if (!kw || f.name.toLowerCase().includes(kw)) {
+            folders.push({
+              id: f.id,
+              name: f.name,
+              ...(recursive ? { path: nextPath } : {}),
+              isPrivate: f.isPrivate,
+            });
+          }
+
+          if (recursive) {
+            queue.push({ id: f.id, path: nextPath });
+          }
+        }
+
+        const matched = listing.documents.filter(
+          (d) => !kw || d.title.toLowerCase().includes(kw),
+        );
+        const visible = await Promise.all(
+          matched.map((d) => isDocVisible(ctx, d)),
+        );
+
+        for (const [i, d] of matched.entries()) {
+          if (documents.length >= limit) {
+            break;
+          }
+
+          if (!visible[i]) {
+            continue;
+          }
+
+          documents.push({
+            id: d.id,
+            title: d.title,
+            ...(recursive
+              ? { folderPath: currentPath || "/" }
+              : { isPrivate: d.isPrivate }),
+            folderId: d.folderId,
+            isPublic: d.isPublic,
+            version: d.version,
+            updatedAt: d.updatedAt,
+            url: bunko.docUrl(d.id),
+          });
+        }
+      }
+    }
+
+    return recursive
+      ? { query: kw || null, folders: folders.slice(0, limit), documents }
+      : {
+          folder: rootMeta?.folder ?? null,
+          breadcrumb: rootMeta?.breadcrumb ?? [],
+          folders,
+          documents,
+        };
   },
 });
 
-export const bunkoAppendDocumentTool = defineTool({
-  name: "bunko_append_document",
+export const bunkoWriteTool = defineTool({
+  name: "bunko_write",
   description:
-    "向已有的 Bunko 云文档末尾幂等追加 Markdown 片段，实时同步给在线协同编辑者（仅管理员或网协管理层可用）。正文须为标准 GFM Markdown，禁止原始 HTML 标签、图片或公式节点。",
+    "仅管理员可用：写入 Bunko 云文档（标准 GFM Markdown <=128 KiB，禁止原始 HTML/图片/公式）：action=create（新建文档，先 bunko_read(list) 选目录）、append（幂等追加）、delete（移入回收站）。",
+  available: (s) => s.bunko.enabled,
   mutating: true,
-  guard: requireAdmin("在 Bunko 云文档追加文档内容"),
+  guard: requireAdmin("操作 Bunko 云文档"),
   parameters: Type.Object(
     {
-      documentId: Type.String({ minLength: 1 }),
-      markdown: Type.String({ minLength: 1 }),
+      action: Type.Union([
+        Type.Literal("create"),
+        Type.Literal("append"),
+        Type.Literal("delete"),
+      ]),
+      title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+      folderId: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+      documentId: Type.Optional(Type.String({ minLength: 1 })),
+      markdown: Type.Optional(Type.String()),
       idempotencyKey: Type.Optional(
         Type.String({ minLength: 1, maxLength: 128 }),
       ),
@@ -333,21 +258,65 @@ export const bunkoAppendDocumentTool = defineTool({
     { additionalProperties: false },
   ),
   execute: async (args, ctx) => {
-    const docId = args.documentId.trim();
-    const derivedKey =
+    const { bunko, shortlink } = ctx.services;
+
+    if (args.action === "create") {
+      if (!args.title?.trim()) {
+        throw new Error("create 必须提供 title");
+      }
+
+      const defaultFolder =
+        ctx.services.getSettings().bunko.autoRecordFolderId || undefined;
+      const doc = await bunko.createDocument({
+        title: args.title,
+        folderId: args.folderId === undefined ? defaultFolder : args.folderId,
+        markdown: args.markdown,
+      });
+      const rawUrl = bunko.docUrl(doc.id);
+      const url = await shortlink.shortenOrFallback(rawUrl);
+
+      return {
+        mutated: true,
+        document: {
+          id: doc.id,
+          title: doc.title,
+          folderId: doc.folderId,
+          version: doc.version,
+          url,
+          ...(url === rawUrl ? {} : { originalUrl: rawUrl }),
+        },
+      };
+    }
+
+    const docId = args.documentId?.trim() ?? "";
+
+    if (!docId) {
+      throw new Error(`${args.action} 必须提供 documentId`);
+    }
+
+    if (args.action === "delete") {
+      return {
+        mutated: true,
+        documentId: docId,
+        ...(await bunko.deleteDocument(docId)),
+      };
+    }
+
+    if (!args.markdown?.trim()) {
+      throw new Error("append 必须提供非空 markdown");
+    }
+
+    const key =
       args.idempotencyKey?.trim() ||
       `berry:${ctx.actor.triggerMessageId ?? "cmd"}:${createHash("sha256")
         .update(`${docId}\0${args.markdown}`)
         .digest("hex")
         .slice(0, 32)}`;
-
-    const res = await ctx.services.bunko.appendContent(
-      docId,
-      args.markdown,
-      derivedKey,
-    );
-    const rawUrl = ctx.services.bunko.docUrl(docId);
-    const url = await ctx.services.shortlink.shortenOrFallback(rawUrl);
+    const rawUrl = bunko.docUrl(docId);
+    const [res, url] = await Promise.all([
+      bunko.appendContent(docId, args.markdown, key),
+      shortlink.shortenOrFallback(rawUrl),
+    ]);
 
     return {
       mutated: true,
@@ -358,35 +327,3 @@ export const bunkoAppendDocumentTool = defineTool({
     };
   },
 });
-
-export const bunkoDeleteDocumentTool = defineTool({
-  name: "bunko_delete_document",
-  description:
-    "将指定的 Bunko 云文档移入回收站（软删除，仅管理员或网协管理层可用）。",
-  mutating: true,
-  guard: requireAdmin("在 Bunko 云文档删除文档"),
-  parameters: Type.Object(
-    {
-      documentId: Type.String({ minLength: 1 }),
-    },
-    { additionalProperties: false },
-  ),
-  execute: async (args, ctx) => {
-    const docId = args.documentId.trim();
-    const res = await ctx.services.bunko.deleteDocument(docId);
-
-    return {
-      mutated: true,
-      documentId: docId,
-      ...res,
-    };
-  },
-});
-
-export const bunkoTools: readonly Tool[] = [
-  bunkoListTreeTool,
-  bunkoReadDocumentTool,
-  bunkoCreateDocumentTool,
-  bunkoAppendDocumentTool,
-  bunkoDeleteDocumentTool,
-];

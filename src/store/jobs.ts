@@ -1,8 +1,5 @@
 import { randomUUID } from "node:crypto";
 
-import type { Selectable } from "kysely";
-import { sql } from "kysely";
-
 import type {
   ChatKey,
   JobKind,
@@ -12,8 +9,8 @@ import type {
   UnifiedInput,
 } from "../types.ts";
 import type { EventBus } from "../utils/logger.ts";
-import type { BerryDatabase } from "./database.ts";
-import type { BerryTables } from "./schema.ts";
+import type { BerryDatabase, SqlRow } from "./db.ts";
+import { SqlWhere, mapRow, placeholders, uniquePositiveInts } from "./db.ts";
 
 export interface JobListFilter {
   limit?: number;
@@ -30,43 +27,26 @@ export interface JobCountsSummary {
   backgroundActive: number;
 }
 
-const decodeJob = <K extends JobKind>(
-  row: Selectable<BerryTables["jobs"]>,
-): JobRecord<K> => ({
-  id: row.id,
-  kind: row.kind as K,
-  dedupeKey: row.dedupe_key,
-  chatKey: row.chat_key,
-  payload: JSON.parse(row.payload_json) as JobPayload<K>,
-  state: row.state as JobRecord["state"],
-  attempts: row.attempts,
-  runAfter: row.run_after,
-  lastError: row.last_error,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
-});
+const decodeJob = <K extends JobKind>(row: SqlRow): JobRecord<K> =>
+  mapRow<JobRecord<K>>(row, { json: { payload_json: "payload" } });
+
+const INSERT_JOB_SQL = `INSERT INTO jobs (kind, dedupe_key, chat_key, payload_json, state, attempts, run_after, last_error, created_at, updated_at)
+  VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?)`;
 
 export class JobsStore {
-  #database: BerryDatabase;
+  #db: BerryDatabase;
   #events: EventBus;
 
   constructor(database: BerryDatabase, events: EventBus) {
-    this.#database = database;
+    this.#db = database;
     this.#events = events;
   }
 
   public async recoverOnStartup(): Promise<number> {
-    const now = Date.now();
-
-    return this.#database.writeTx(async (trx) => {
-      const res = await trx
-        .updateTable("jobs")
-        .set({ state: "pending", updated_at: now })
-        .where("state", "=", "running")
-        .executeTakeFirst();
-
-      return Number(res.numUpdatedRows);
-    });
+    return this.#db.run(
+      "UPDATE jobs SET state = 'pending', updated_at = ? WHERE state = 'running'",
+      Date.now(),
+    ).changes;
   }
 
   public async enqueue<K extends JobKind>(
@@ -76,26 +56,28 @@ export class JobsStore {
     payload: JobPayload<K>,
     runAfter = Date.now(),
   ): Promise<void> {
+    this.enqueueSync(kind, dedupeKey, chatKey, payload, runAfter);
+  }
+
+  public enqueueSync<K extends JobKind>(
+    kind: K,
+    dedupeKey: string,
+    chatKey: string,
+    payload: JobPayload<K>,
+    runAfter = Date.now(),
+  ): void {
     const now = Date.now();
 
-    await this.#database.writeTx(async (trx) => {
-      await trx
-        .insertInto("jobs")
-        .values({
-          kind,
-          dedupe_key: dedupeKey,
-          chat_key: chatKey,
-          payload_json: JSON.stringify(payload),
-          state: "pending",
-          attempts: 0,
-          run_after: runAfter,
-          last_error: null,
-          created_at: now,
-          updated_at: now,
-        })
-        .onConflict((oc) => oc.column("dedupe_key").doNothing())
-        .execute();
-    });
+    this.#db.run(
+      INSERT_JOB_SQL.replace("INSERT INTO", "INSERT OR IGNORE INTO"),
+      kind,
+      dedupeKey,
+      chatKey,
+      JSON.stringify(payload),
+      runAfter,
+      now,
+      now,
+    );
   }
 
   public async enqueueUniqueActive<K extends JobKind>(
@@ -103,67 +85,40 @@ export class JobsStore {
     chatKey: string,
     payload: JobPayload<K>,
     options: { runAfter?: number } = {},
-  ): Promise<{
-    job: JobRecord<K>;
-    alreadyActive: boolean;
-  }> {
+  ): Promise<{ job: JobRecord<K>; alreadyActive: boolean }> {
     const now = Date.now();
-    const runAfter = options.runAfter ?? now;
-
-    const result = await this.#database.writeTx(async (trx) => {
-      const existing = await trx
-        .selectFrom("jobs")
-        .selectAll()
-        .where("kind", "=", kind)
-        .where("chat_key", "=", chatKey)
-        .where("state", "in", ["pending", "running"])
-        .orderBy("id", "desc")
-        .limit(1)
-        .executeTakeFirst();
+    const res = this.#db.tx(() => {
+      const existing = this.#db.get(
+        "SELECT * FROM jobs WHERE kind = ? AND chat_key = ? AND state IN ('pending', 'running') ORDER BY id DESC LIMIT 1",
+        kind,
+        chatKey,
+      );
 
       if (existing) {
-        return {
-          job: decodeJob<K>(existing),
-          alreadyActive: true,
-        };
+        return { job: decodeJob<K>(existing), alreadyActive: true };
       }
 
-      const created = await trx
-        .insertInto("jobs")
-        .values({
-          kind,
-          dedupe_key: `${kind}:${chatKey}:${now}:${randomUUID().slice(0, 6)}`,
-          chat_key: chatKey,
-          payload_json: JSON.stringify(payload),
-          state: "pending",
-          attempts: 0,
-          run_after: runAfter,
-          last_error: null,
-          created_at: now,
-          updated_at: now,
-        })
-        .returningAll()
-        .executeTakeFirstOrThrow();
+      const created = this.#db.get(
+        `${INSERT_JOB_SQL} RETURNING *`,
+        kind,
+        `${kind}:${chatKey}:${now}:${randomUUID().slice(0, 6)}`,
+        chatKey,
+        JSON.stringify(payload),
+        options.runAfter ?? now,
+        now,
+        now,
+      )!;
 
-      return {
-        job: decodeJob<K>(created),
-        alreadyActive: false,
-      };
+      return { job: decodeJob<K>(created), alreadyActive: false };
     });
 
-    if (!result.alreadyActive) {
-      this.#emitJobUpdate(
-        result.job.id,
-        result.job.kind,
-        result.job.chatKey,
-        result.job.state,
-      );
+    if (!res.alreadyActive) {
+      this.#emit(res.job.id, res.job.kind, res.job.chatKey, res.job.state);
     }
 
-    return result;
+    return res;
   }
 
-  // Coalesce messages for the same chat within the fixed 1s window from first message.
   public async coalesceGateBatch(
     chatKey: ChatKey,
     messageId: number,
@@ -171,14 +126,15 @@ export class JobsStore {
   ): Promise<void> {
     const now = Date.now();
 
-    await this.#database.writeTx(async (trx) => {
-      const pending = await trx
-        .selectFrom("jobs")
-        .selectAll()
-        .where("kind", "=", "gate_batch")
-        .where("state", "=", "pending")
-        .where("chat_key", "=", chatKey)
-        .executeTakeFirst();
+    this.#db.tx(() => {
+      const pending = this.#db.get<{
+        id: number;
+        payload_json: string;
+        run_after: number;
+      }>(
+        "SELECT id, payload_json, run_after FROM jobs WHERE kind = 'gate_batch' AND state = 'pending' AND chat_key = ? LIMIT 1",
+        chatKey,
+      );
 
       if (pending) {
         const payload = JSON.parse(
@@ -192,46 +148,34 @@ export class JobsStore {
         }
 
         if (added || nextRunAfter < pending.run_after) {
-          await trx
-            .updateTable("jobs")
-            .set({
-              payload_json: JSON.stringify(payload),
-              run_after: nextRunAfter,
-              updated_at: now,
-            })
-            .where("id", "=", pending.id)
-            .execute();
+          this.#db.run(
+            "UPDATE jobs SET payload_json = ?, run_after = ?, updated_at = ? WHERE id = ?",
+            JSON.stringify(payload),
+            nextRunAfter,
+            now,
+            pending.id,
+          );
         }
 
         return;
       }
 
-      await trx
-        .insertInto("jobs")
-        .values({
-          kind: "gate_batch",
-          dedupe_key: `gate_batch:${chatKey}:${messageId}:${now}`,
-          chat_key: chatKey,
-          payload_json: JSON.stringify({
-            chatKey,
-            messageIds: [messageId],
-          } satisfies JobPayloads["gate_batch"]),
-          state: "pending",
-          attempts: 0,
-          run_after: runAfter,
-          last_error: null,
-          created_at: now,
-          updated_at: now,
-        })
-        .execute();
+      this.#db.run(
+        INSERT_JOB_SQL,
+        "gate_batch",
+        `gate_batch:${chatKey}:${messageId}:${now}`,
+        chatKey,
+        JSON.stringify({ chatKey, messageIds: [messageId] }),
+        runAfter,
+        now,
+        now,
+      );
     });
   }
 
-  // Merge pending qq_batch invoke jobs for the same chat and privilege tier so rapid
-  // bursts (including alternating multi-speaker chatter) run as one turn without role leakage.
   public async coalesceInvoke(payload: UnifiedInput): Promise<void> {
     if (payload.source !== "qq_batch") {
-      await this.enqueue(
+      this.enqueueSync(
         "invoke",
         `invoke:${payload.chatKey}:${payload.source}:${Date.now()}:${randomUUID().slice(0, 6)}`,
         payload.chatKey,
@@ -241,25 +185,20 @@ export class JobsStore {
       return;
     }
 
-    const MAX_BATCH_MESSAGES = 12;
     const now = Date.now();
 
-    await this.#database.writeTx(async (trx) => {
-      const pendingRows = await trx
-        .selectFrom("jobs")
-        .selectAll()
-        .where("kind", "=", "invoke")
-        .where("state", "=", "pending")
-        .where("chat_key", "=", payload.chatKey)
-        .orderBy("id", "asc")
-        .execute();
+    this.#db.tx(() => {
+      const pendingRows = this.#db.all<{ id: number; payload_json: string }>(
+        "SELECT id, payload_json FROM jobs WHERE kind = 'invoke' AND state = 'pending' AND chat_key = ? ORDER BY id ASC",
+        payload.chatKey,
+      );
 
       for (const row of pendingRows) {
         const existing = JSON.parse(row.payload_json) as UnifiedInput;
 
         if (
           existing.source !== "qq_batch" ||
-          existing.triggerMessageIds.length >= MAX_BATCH_MESSAGES
+          existing.triggerMessageIds.length >= 12
         ) {
           continue;
         }
@@ -281,29 +220,26 @@ export class JobsStore {
             ...payload.triggerMessageIds,
           ]),
         ].sort((a, b) => a - b);
-
         const sameSender = Boolean(
           existing.senderId &&
           payload.senderId &&
           existing.senderId === payload.senderId,
         );
 
-        await trx
-          .updateTable("jobs")
-          .set({
-            payload_json: JSON.stringify({
-              ...existing,
-              triggerMessageIds: mergedIds,
-              accessRole: payload.accessRole ?? existing.accessRole,
-              senderId: sameSender ? existing.senderId : undefined,
-              senderName: sameSender
-                ? (payload.senderName ?? existing.senderName)
-                : undefined,
-            } satisfies UnifiedInput),
-            updated_at: now,
-          })
-          .where("id", "=", row.id)
-          .execute();
+        this.#db.run(
+          "UPDATE jobs SET payload_json = ?, updated_at = ? WHERE id = ?",
+          JSON.stringify({
+            ...existing,
+            triggerMessageIds: mergedIds,
+            accessRole: payload.accessRole ?? existing.accessRole,
+            senderId: sameSender ? existing.senderId : undefined,
+            senderName: sameSender
+              ? (payload.senderName ?? existing.senderName)
+              : undefined,
+          } satisfies UnifiedInput),
+          now,
+          row.id,
+        );
 
         return;
       }
@@ -311,114 +247,123 @@ export class JobsStore {
       const firstId = payload.triggerMessageIds[0] ?? 0;
       const lastId = payload.triggerMessageIds.at(-1) ?? 0;
 
-      await trx
-        .insertInto("jobs")
-        .values({
-          kind: "invoke",
-          dedupe_key: `invoke:${payload.chatKey}:${firstId}-${lastId}:${now}:${randomUUID().slice(0, 6)}`,
-          chat_key: payload.chatKey,
-          payload_json: JSON.stringify(payload),
-          state: "pending",
-          attempts: 0,
-          run_after: now,
-          last_error: null,
-          created_at: now,
-          updated_at: now,
-        })
-        .execute();
+      this.#db.run(
+        INSERT_JOB_SQL,
+        "invoke",
+        `invoke:${payload.chatKey}:${firstId}-${lastId}:${now}:${randomUUID().slice(0, 6)}`,
+        payload.chatKey,
+        JSON.stringify(payload),
+        now,
+        now,
+        now,
+      );
     });
+  }
+
+  public nextPendingRunAt(kinds?: readonly JobKind[]): number | null {
+    if (kinds?.length === 0) {
+      return null;
+    }
+
+    const row = kinds
+      ? this.#db.get<{ next_run: number | null }>(
+          `SELECT MIN(run_after) AS next_run FROM jobs WHERE state = 'pending' AND kind IN (${placeholders(kinds.length)})`,
+          ...kinds,
+        )
+      : this.#db.get<{ next_run: number | null }>(
+          "SELECT MIN(run_after) AS next_run FROM jobs WHERE state = 'pending'",
+        );
+
+    return row?.next_run ?? null;
   }
 
   public async claim(
     kinds: JobKind[],
     now = Date.now(),
-    options: { maxPerChatKey?: number } = {},
+    options: {
+      maxPerChatKey?: number;
+      excludeChatKeys?: readonly string[];
+    } = {},
   ): Promise<JobRecord | null> {
+    return this.claimSync(kinds, now, options);
+  }
+
+  public claimSync(
+    kinds: JobKind[],
+    now = Date.now(),
+    options: {
+      maxPerChatKey?: number;
+      excludeChatKeys?: readonly string[];
+    } = {},
+  ): JobRecord | null {
     if (kinds.length === 0) {
       return null;
     }
 
-    const job = await this.#database.writeTx(async (trx) => {
-      let query = trx
-        .selectFrom("jobs")
-        .selectAll()
-        .where("state", "=", "pending")
-        .where("kind", "in", kinds)
-        .where("run_after", "<=", now);
+    const w = new SqlWhere()
+      .add("state = 'pending'")
+      .in("kind", kinds)
+      .add("run_after <= ?", now);
 
-      if (options.maxPerChatKey && options.maxPerChatKey > 0) {
-        const cap = options.maxPerChatKey;
-
-        query = query.where("chat_key", "not in", (eb) =>
-          eb
-            .selectFrom("jobs")
-            .select("chat_key")
-            .where("state", "=", "running")
-            .where("kind", "in", kinds)
-            .groupBy("chat_key")
-            .having(sql<number>`count(*)`, ">=", cap),
-        );
-      }
-
-      const next = await query
-        .orderBy("run_after", "asc")
-        .orderBy("id", "asc")
-        .limit(1)
-        .executeTakeFirst();
-
-      if (!next) {
-        return null;
-      }
-
-      const updated = await trx
-        .updateTable("jobs")
-        .set({
-          state: "running",
-          attempts: next.attempts + 1,
-          updated_at: now,
-        })
-        .where("id", "=", next.id)
-        .where("state", "=", "pending")
-        .returningAll()
-        .executeTakeFirst();
-
-      return updated ? decodeJob(updated) : null;
-    });
-
-    if (job) {
-      this.#emitJobUpdate(job.id, job.kind, job.chatKey, job.state);
+    if (options.excludeChatKeys?.length) {
+      w.add(
+        `chat_key NOT IN (${placeholders(options.excludeChatKeys.length)})`,
+        ...options.excludeChatKeys,
+      );
+    } else if (options.maxPerChatKey && options.maxPerChatKey > 0) {
+      w.add(
+        `chat_key NOT IN (SELECT chat_key FROM jobs WHERE state = 'running' AND kind IN (${placeholders(kinds.length)}) GROUP BY chat_key HAVING COUNT(*) >= ?)`,
+        ...kinds,
+        options.maxPerChatKey,
+      );
     }
+
+    // Read-only fast path: zero write transactions when no job is ready.
+    const next = this.#db.get<{ id: number; attempts: number }>(
+      `SELECT id, attempts FROM jobs ${w.sql()} ORDER BY run_after ASC, id ASC LIMIT 1`,
+      ...w.params,
+    );
+
+    if (!next) {
+      return null;
+    }
+
+    const updated = this.#db.get(
+      "UPDATE jobs SET state = 'running', attempts = ?, updated_at = ? WHERE id = ? AND state = 'pending' RETURNING *",
+      next.attempts + 1,
+      now,
+      next.id,
+    );
+
+    if (!updated) {
+      return null;
+    }
+
+    const job = decodeJob(updated);
+
+    this.#emit(job.id, job.kind, job.chatKey, job.state);
 
     return job;
   }
 
   public async done(id: number): Promise<void> {
-    const now = Date.now();
-    const row = await this.#database.writeTx((trx) =>
-      trx
-        .updateTable("jobs")
-        .set({ state: "done", last_error: null, updated_at: now })
-        .where("id", "=", id)
-        .returningAll()
-        .executeTakeFirst(),
+    const row = this.#db.get<{ id: number; kind: string; chat_key: string }>(
+      "UPDATE jobs SET state = 'done', last_error = NULL, updated_at = ? WHERE id = ? RETURNING id, kind, chat_key",
+      Date.now(),
+      id,
     );
 
     if (row) {
-      this.#emitJobUpdate(row.id, row.kind, row.chat_key, "done");
+      this.#emit(row.id, row.kind, row.chat_key, "done");
     }
   }
 
   public async interrupt(id: number): Promise<void> {
-    const now = Date.now();
-
-    await this.#database.writeTx(async (trx) => {
-      await trx
-        .updateTable("jobs")
-        .set({ state: "pending", updated_at: now })
-        .where("id", "=", id)
-        .where("state", "=", "running")
-        .execute();
-    });
+    this.#db.run(
+      "UPDATE jobs SET state = 'pending', updated_at = ? WHERE id = ? AND state = 'running'",
+      Date.now(),
+      id,
+    );
   }
 
   public async retryOrFail(
@@ -427,52 +372,36 @@ export class JobsStore {
     retryable: boolean,
   ): Promise<"pending" | "failed"> {
     const now = Date.now();
-    const maxAttempts = 4;
-    const state =
-      retryable && job.attempts < maxAttempts ? "pending" : "failed";
+    const state = retryable && job.attempts < 4 ? "pending" : "failed";
     const backoffMs = Math.min(
       60_000,
       2000 * 2 ** Math.max(0, job.attempts - 1),
     );
 
-    await this.#database.writeTx(async (trx) => {
-      await trx
-        .updateTable("jobs")
-        .set({
-          state,
-          last_error: error,
-          run_after: state === "pending" ? now + backoffMs : job.runAfter,
-          updated_at: now,
-        })
-        .where("id", "=", job.id)
-        .execute();
-    });
-
-    this.#emitJobUpdate(job.id, job.kind, job.chatKey, state);
+    this.#db.run(
+      "UPDATE jobs SET state = ?, last_error = ?, run_after = ?, updated_at = ? WHERE id = ?",
+      state,
+      error,
+      state === "pending" ? now + backoffMs : job.runAfter,
+      now,
+      job.id,
+    );
+    this.#emit(job.id, job.kind, job.chatKey, state);
 
     return state;
   }
 
   public async retry(id: number): Promise<boolean> {
     const now = Date.now();
-    const row = await this.#database.writeTx((trx) =>
-      trx
-        .updateTable("jobs")
-        .set({
-          state: "pending",
-          attempts: 0,
-          run_after: now,
-          last_error: null,
-          updated_at: now,
-        })
-        .where("id", "=", id)
-        .where("state", "in", ["failed", "done"])
-        .returningAll()
-        .executeTakeFirst(),
+    const row = this.#db.get<{ id: number; kind: string; chat_key: string }>(
+      "UPDATE jobs SET state = 'pending', attempts = 0, run_after = ?, last_error = NULL, updated_at = ? WHERE id = ? AND state IN ('failed', 'done') RETURNING id, kind, chat_key",
+      now,
+      now,
+      id,
     );
 
     if (row) {
-      this.#emitJobUpdate(row.id, row.kind, row.chat_key, "pending");
+      this.#emit(row.id, row.kind, row.chat_key, "pending");
     }
 
     return Boolean(row);
@@ -480,67 +409,46 @@ export class JobsStore {
 
   public async retryAllFailed(): Promise<number> {
     const now = Date.now();
-    const rows = await this.#database.writeTx((trx) =>
-      trx
-        .updateTable("jobs")
-        .set({
-          state: "pending",
-          attempts: 0,
-          run_after: now,
-          last_error: null,
-          updated_at: now,
-        })
-        .where("state", "=", "failed")
-        .returningAll()
-        .execute(),
+    const rows = this.#db.all<{ id: number; kind: string; chat_key: string }>(
+      "UPDATE jobs SET state = 'pending', attempts = 0, run_after = ?, last_error = NULL, updated_at = ? WHERE state = 'failed' RETURNING id, kind, chat_key",
+      now,
+      now,
     );
 
-    for (const row of rows) {
-      this.#emitJobUpdate(row.id, row.kind, row.chat_key, "pending");
+    for (const r of rows) {
+      this.#emit(r.id, r.kind, r.chat_key, "pending");
     }
 
     return rows.length;
   }
 
   public async cancel(id: number): Promise<boolean> {
-    const now = Date.now();
-    const row = await this.#database.writeTx((trx) =>
-      trx
-        .updateTable("jobs")
-        .set({
-          state: "failed",
-          last_error: "已人工取消",
-          updated_at: now,
-        })
-        .where("id", "=", id)
-        .where("state", "=", "pending")
-        .returningAll()
-        .executeTakeFirst(),
+    const row = this.#db.get<{ id: number; kind: string; chat_key: string }>(
+      "UPDATE jobs SET state = 'failed', last_error = '已人工取消', updated_at = ? WHERE id = ? AND state = 'pending' RETURNING id, kind, chat_key",
+      Date.now(),
+      id,
     );
 
     if (row) {
-      this.#emitJobUpdate(row.id, row.kind, row.chat_key, "failed");
+      this.#emit(row.id, row.kind, row.chat_key, "failed");
     }
 
     return Boolean(row);
   }
 
   public async getByIds(ids: number[]): Promise<JobRecord[]> {
-    const unique = [
-      ...new Set(ids.filter((id) => Number.isInteger(id) && id > 0)),
-    ];
+    const unique = uniquePositiveInts(ids);
 
     if (unique.length === 0) {
       return [];
     }
 
-    const rows = await this.#database.db
-      .selectFrom("jobs")
-      .selectAll()
-      .where("id", "in", unique)
-      .execute();
-
-    return rows.map(decodeJob);
+    return this.#db
+      .all(
+        `SELECT * FROM jobs WHERE id IN (${placeholders(unique.length)})`,
+        ...unique,
+      )
+      .map(decodeJob);
   }
 
   public async list(
@@ -548,69 +456,69 @@ export class JobsStore {
   ): Promise<JobRecord[]> {
     const opts: JobListFilter =
       typeof filter === "number" ? { limit: filter } : filter;
-    const limit = Math.min(200, Math.max(1, opts.limit ?? 100));
-
-    let query = this.#database.db.selectFrom("jobs").selectAll();
+    const w = new SqlWhere()
+      .eq("state", opts.state)
+      .eq("chat_key", opts.chatKey);
 
     if (opts.kind) {
-      query = query.where("kind", "=", opts.kind);
+      w.eq("kind", opts.kind);
     } else if (opts.kinds) {
       if (opts.kinds.length === 0) {
         return [];
       }
 
-      query = query.where("kind", "in", [...opts.kinds]);
+      w.in("kind", opts.kinds);
     }
 
-    if (opts.state) {
-      query = query.where("state", "=", opts.state);
-    }
-
-    if (opts.chatKey) {
-      query = query.where("chat_key", "=", opts.chatKey);
-    }
-
-    const rows = await query.orderBy("id", "desc").limit(limit).execute();
-
-    return rows.map(decodeJob);
+    return this.#db
+      .all(
+        `SELECT * FROM jobs ${w.sql()} ORDER BY id DESC LIMIT ?`,
+        ...w.params,
+        Math.min(200, Math.max(1, opts.limit ?? 100)),
+      )
+      .map(decodeJob);
   }
 
   public async counts(
     backgroundKinds: readonly string[] = [],
   ): Promise<JobCountsSummary> {
-    const rows = await this.#database.db
-      .selectFrom("jobs")
-      .select(["kind", "state"])
-      .where("state", "in", ["pending", "running", "failed"])
-      .execute();
-
     const bgSet = new Set(backgroundKinds);
-    let pending = 0;
-    let running = 0;
-    let failed = 0;
-    let backgroundActive = 0;
+    const out: JobCountsSummary = {
+      pending: 0,
+      running: 0,
+      failed: 0,
+      backgroundActive: 0,
+    };
 
-    for (const row of rows) {
-      if (row.state === "pending") {
-        pending++;
-      } else if (row.state === "running") {
-        running++;
-      } else if (row.state === "failed") {
-        failed++;
+    for (const row of this.#db.all<{
+      kind: string;
+      state: string;
+      cnt: number;
+    }>(
+      "SELECT kind, state, COUNT(*) AS cnt FROM jobs WHERE state IN ('pending', 'running', 'failed') GROUP BY kind, state",
+    )) {
+      const n = Number(row.cnt);
+
+      if (
+        row.state === "pending" ||
+        row.state === "running" ||
+        row.state === "failed"
+      ) {
+        out[row.state] += n;
       }
 
       if (
         (row.state === "pending" || row.state === "running") &&
         bgSet.has(row.kind)
       ) {
-        backgroundActive++;
+        out.backgroundActive += n;
       }
     }
 
-    return { pending, running, failed, backgroundActive };
+    return out;
   }
 
-  #emitJobUpdate(
+  #emit(
     id: number,
     kind: JobKind,
     chatKey: string,

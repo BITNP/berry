@@ -43,35 +43,26 @@ import {
   useEventStream,
   useLiveRefresh,
 } from "../composables/useEventStream.ts";
+import { useShellStatus } from "../composables/useShellStatus.ts";
 import { useTheme } from "../composables/useTheme.ts";
-
-interface ShellStatus {
-  workerRunning: boolean;
-  botPaused: boolean;
-  botQQ: string;
-  botAccount: { user_id: string; nickname: string } | null;
-  gatewayHealth: { configured: boolean; reachable: boolean };
-  gatewayStreamConnected: boolean;
-  pendingJobs: number;
-  activeBackgroundJobs: number;
-}
+import { useIsMobile } from "../composables/useViewport.ts";
 
 const route = useRoute();
 const router = useRouter();
 const auth = useAuth();
 const message = useMessage();
 const { theme, toggle: toggleTheme } = useTheme();
+const isMobile = useIsMobile(859);
+const { status, refresh: loadStatus } = useShellStatus();
 
-const isMobile = ref(false);
 const mobileDrawerOpen = ref(false);
 const togglingPause = ref(false);
-const status = ref<ShellStatus | null>(null);
 
 const { connected: sseConnected } = useEventStream(() => undefined);
 
 useLiveRefresh({
   events: ["job_update", "delivery_update", "message_update"],
-  debounceMs: 400,
+  debounceMs: 500,
   refresh: () => loadStatus(),
 });
 
@@ -116,18 +107,17 @@ const menuOptions: MenuOption[] = [
   },
 ];
 
-const activeMenuKey = computed(() => route.path);
 const currentTitle = computed(() =>
   typeof route.meta.title === "string" ? route.meta.title : "控制台",
 );
 
-const userRoleLabel = computed(() => {
-  if (auth.devAuthBypass) {
-    return "开发免登";
-  }
-
-  return auth.user?.permissions.systemAdmin ? "系统管理员" : "网协管理层";
-});
+const userRoleLabel = computed(() =>
+  auth.devAuthBypass
+    ? "开发免登"
+    : auth.user?.permissions.systemAdmin
+      ? "系统管理员"
+      : "网协管理层",
+);
 
 const botAvatarUrl = computed(() =>
   status.value?.botQQ ? `/api/admin/avatars/user/${status.value.botQQ}` : "",
@@ -143,44 +133,47 @@ const botDisplayName = computed(() => {
   return status.value?.botQQ ? `QQ ${status.value.botQQ}` : "Berry";
 });
 
-function updateViewport() {
-  isMobile.value = window.innerWidth < 860;
+const gatewayState = computed(() => {
+  const s = status.value;
 
-  if (!isMobile.value) {
-    mobileDrawerOpen.value = false;
+  if (!s) {
+    return null;
   }
-}
 
-async function loadStatus() {
-  try {
-    status.value = await apiFetch<ShellStatus>("/api/admin/overview");
-  } catch {
-    // Keep last status on transient failures.
+  if (s.gatewayHealth.reachable && s.gatewayStreamConnected) {
+    return {
+      type: "success" as const,
+      dot: "ok",
+      tip: "Message Gateway 在线，事件流已连接",
+    };
   }
-}
 
-function handleStatusEvent() {
-  void loadStatus();
-}
+  if (s.gatewayHealth.reachable) {
+    return {
+      type: "warning" as const,
+      dot: "warn",
+      tip: "Message Gateway 在线，事件流未连接",
+    };
+  }
+
+  return {
+    type: "error" as const,
+    dot: "",
+    tip: s.gatewayHealth.configured
+      ? "Message Gateway 不可达"
+      : "未配置 Gateway URL",
+  };
+});
 
 async function handleSelectMenu(key: string) {
   mobileDrawerOpen.value = false;
-
   if (key !== route.path) {
     await router.push(key);
   }
 }
 
-function handleMobileMenuClick(event: MouseEvent) {
-  const target = event.target as HTMLElement | null;
-
-  if (target?.closest(".n-menu-item-content")) {
-    mobileDrawerOpen.value = false;
-  }
-}
-
 watch(
-  () => route.fullPath,
+  () => [route.fullPath, isMobile.value],
   () => {
     mobileDrawerOpen.value = false;
   },
@@ -194,17 +187,15 @@ async function handleToggleBotPause() {
   togglingPause.value = true;
 
   try {
-    const nextPaused = !status.value.botPaused;
     const res = await apiFetch<{ botPaused: boolean }>("/api/admin/bot/state", {
       method: "POST",
-      body: JSON.stringify({ paused: nextPaused }),
+      body: JSON.stringify({ paused: !status.value.botPaused }),
     });
 
     status.value.botPaused = res.botPaused;
     message.success(
       res.botPaused ? "已暂停被动应答（仍持续记录消息）" : "已恢复自动应答",
     );
-    window.dispatchEvent(new CustomEvent("berry:status-changed"));
   } catch (err) {
     message.error(err instanceof Error ? err.message : "切换状态失败");
   } finally {
@@ -220,9 +211,6 @@ async function handleLogout() {
 let statusTimer: ReturnType<typeof setInterval> | null = null;
 
 onMounted(() => {
-  updateViewport();
-  window.addEventListener("resize", updateViewport);
-  window.addEventListener("berry:status-changed", handleStatusEvent);
   void loadStatus();
   statusTimer = setInterval(() => {
     void loadStatus();
@@ -230,9 +218,6 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  window.removeEventListener("resize", updateViewport);
-  window.removeEventListener("berry:status-changed", handleStatusEvent);
-
   if (statusTimer) {
     clearInterval(statusTimer);
   }
@@ -244,7 +229,6 @@ onUnmounted(() => {
     <NLayoutSider
       v-if="!isMobile"
       bordered
-      class="shell-sider"
       content-style="height: 100%;"
       :width="196"
     >
@@ -260,7 +244,7 @@ onUnmounted(() => {
             :indent="0"
             :options="menuOptions"
             :root-indent="16"
-            :value="activeMenuKey"
+            :value="route.path"
             @update:value="handleSelectMenu"
           />
         </div>
@@ -278,9 +262,7 @@ onUnmounted(() => {
             </NAvatar>
             <div class="user-meta">
               <div class="user-name">{{ auth.user?.name || "管理员" }}</div>
-              <div class="user-role">
-                {{ userRoleLabel }}
-              </div>
+              <div class="user-role">{{ userRoleLabel }}</div>
             </div>
           </div>
           <NButton block quaternary size="small" @click="handleLogout">
@@ -303,15 +285,13 @@ onUnmounted(() => {
         body-content-style="padding: 10px 8px;"
         title="Berry 树莓娘"
       >
-        <div @click="handleMobileMenuClick">
-          <NMenu
-            :indent="0"
-            :options="menuOptions"
-            :root-indent="16"
-            :value="activeMenuKey"
-            @update:value="handleSelectMenu"
-          />
-        </div>
+        <NMenu
+          :indent="0"
+          :options="menuOptions"
+          :root-indent="16"
+          :value="route.path"
+          @update:value="handleSelectMenu"
+        />
         <template #footer>
           <div class="drawer-footer-col">
             <div class="user-name sub-note">
@@ -381,45 +361,19 @@ onUnmounted(() => {
             后台任务 {{ status.activeBackgroundJobs }}
           </NButton>
 
-          <NTooltip v-if="status">
+          <NTooltip v-if="gatewayState">
             <template #trigger>
-              <NTag
-                size="small"
-                :type="
-                  status.gatewayHealth.reachable
-                    ? status.gatewayStreamConnected
-                      ? 'success'
-                      : 'warning'
-                    : 'error'
-                "
-              >
-                <span
-                  class="dot"
-                  :class="
-                    status.gatewayHealth.reachable
-                      ? status.gatewayStreamConnected
-                        ? 'ok'
-                        : 'warn'
-                      : ''
-                  "
-                />
+              <NTag size="small" :type="gatewayState.type">
+                <span class="dot" :class="gatewayState.dot" />
                 网关
               </NTag>
             </template>
-            {{
-              status.gatewayHealth.reachable
-                ? status.gatewayStreamConnected
-                  ? "Message Gateway 在线，事件流已连接"
-                  : "Message Gateway 在线，事件流未连接"
-                : status.gatewayHealth.configured
-                  ? "Message Gateway 不可达"
-                  : "未配置 Gateway URL"
-            }}
+            {{ gatewayState.tip }}
           </NTooltip>
 
           <NTooltip>
             <template #trigger>
-              <span class="sse-badge" :class="{ on: sseConnected }">
+              <span class="sse-badge">
                 <span class="dot" :class="{ ok: sseConnected }" />
                 <span v-if="!isMobile">实时流</span>
               </span>
@@ -466,11 +420,15 @@ onUnmounted(() => {
   min-width: 0;
 }
 
-.drawer-footer-col {
-  width: 100%;
+.drawer-footer-col,
+.sider-footer {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.drawer-footer-col {
+  width: 100%;
 }
 
 .sider-inner {
@@ -498,7 +456,7 @@ onUnmounted(() => {
   width: 9px;
   height: 9px;
   border-radius: 999px;
-  background: #be123c;
+  background: var(--berry-accent);
   flex-shrink: 0;
 }
 
@@ -508,18 +466,21 @@ onUnmounted(() => {
   letter-spacing: -0.02em;
 }
 
-.brand-sub {
+.brand-sub,
+.user-role,
+.sse-badge {
   font-size: 12px;
   color: var(--berry-muted);
+}
+
+.user-role {
+  font-size: 11px;
 }
 
 .sider-footer {
   margin-top: auto;
   padding-top: 10px;
   border-top: 1px solid var(--berry-border);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
 }
 
 .user-card {
@@ -541,11 +502,6 @@ onUnmounted(() => {
   text-overflow: ellipsis;
 }
 
-.user-role {
-  font-size: 11px;
-  color: var(--berry-muted);
-}
-
 .shell-header {
   height: 48px;
   flex-shrink: 0;
@@ -556,10 +512,15 @@ onUnmounted(() => {
   gap: 12px;
 }
 
-.header-left {
+.header-left,
+.header-right,
+.bot-chip {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.header-left {
   min-width: 0;
   flex-shrink: 0;
 }
@@ -568,19 +529,6 @@ onUnmounted(() => {
   font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
-}
-
-.header-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.bot-chip {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding-right: 4px;
 }
 
 .bot-label {
@@ -596,8 +544,6 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 12px;
-  color: var(--berry-muted);
 }
 
 .dot {
@@ -605,16 +551,16 @@ onUnmounted(() => {
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  background: #b91c1c;
+  background: var(--berry-error);
   margin-right: 4px;
 }
 
 .dot.ok {
-  background: #15803d;
+  background: var(--berry-success);
 }
 
 .dot.warn {
-  background: #d97706;
+  background: var(--berry-warning);
 }
 
 .sse-badge .dot {
@@ -651,13 +597,11 @@ onUnmounted(() => {
 
   .header-right {
     gap: 5px;
-    min-width: 0;
     flex-shrink: 0;
   }
 
   .bot-chip {
     gap: 4px;
-    padding-right: 0;
   }
 
   .content-container {

@@ -1,24 +1,24 @@
 import type { EventBus } from "../utils/logger.ts";
-import { AssetsStore } from "./assets.ts";
-import { GuildAuditStore } from "./audit.ts";
-import { ChatsStore } from "./chats.ts";
 import { ConversationsStore } from "./conversations.ts";
-import { CursorsStore } from "./cursors.ts";
-import { BerryDatabase } from "./database.ts";
-import { DeliveriesStore } from "./deliveries.ts";
+import { BerryDatabase } from "./db.ts";
 import { GateDecisionsStore } from "./gate.ts";
-import { ImpressionsStore } from "./impressions.ts";
-import { JargonStore } from "./jargon.ts";
 import { JobsStore } from "./jobs.ts";
+import { ImpressionsStore, JargonStore, MemoriesStore } from "./knowledge.ts";
 import { MaintenanceStore } from "./maintenance.ts";
-import { MemoriesStore } from "./memories.ts";
+import { AssetsStore, ReactionsStore } from "./media.ts";
 import { MessagesStore } from "./messages.ts";
-import { ReactionsStore } from "./reactions.ts";
+import { DeliveriesStore, GuildAuditStore } from "./ops.ts";
 import { SchedulesStore } from "./schedules.ts";
-import { AdminSessionsStore } from "./sessions.ts";
-import { SettingsStore } from "./settings.ts";
+import {
+  AdminSessionsStore,
+  ChatsStore,
+  CursorsStore,
+  SettingsStore,
+} from "./state.ts";
 import { StickersStore } from "./stickers.ts";
 import { UsageStore } from "./usage.ts";
+
+export type { AdminPermissions, AdminSession } from "./state.ts";
 
 export class Store {
   public readonly database: BerryDatabase;
@@ -66,9 +66,7 @@ export class Store {
   }
 
   public static async open(dataDir: string, events: EventBus): Promise<Store> {
-    const database = await BerryDatabase.open(dataDir);
-
-    return new Store(database, events);
+    return new Store(BerryDatabase.open(dataDir), events);
   }
 
   public get assetsDir(): string {
@@ -79,7 +77,7 @@ export class Store {
     return this.database.avatarsDir;
   }
 
-  public close(): Promise<void> {
-    return this.database.close();
+  public async close(): Promise<void> {
+    this.database.close();
   }
 }

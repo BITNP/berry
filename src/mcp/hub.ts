@@ -38,104 +38,7 @@ export class McpHub {
 
   public async sync(configs: McpServerConfig[]): Promise<void> {
     await this.close();
-    this.#statuses = [];
-
-    for (const cfg of configs) {
-      if (!cfg.enabled) {
-        this.#statuses.push({
-          name: cfg.name,
-          transport: cfg.transport,
-          connected: false,
-          toolCount: 0,
-          error: "已禁用",
-        });
-
-        continue;
-      }
-
-      try {
-        const client = new Client(
-          { name: "berry", version: "0.1.0" },
-          { capabilities: {} },
-        );
-
-        if (cfg.transport === "stdio") {
-          if (!cfg.command) {
-            throw new Error("stdio server requires command");
-          }
-
-          const transport = new StdioClientTransport({
-            command: cfg.command,
-            args: cfg.args ?? [],
-          });
-
-          await client.connect(transport);
-        } else {
-          if (!cfg.url) {
-            throw new Error("http server requires url");
-          }
-
-          const transport = new StreamableHTTPClientTransport(
-            new URL(cfg.url),
-            cfg.headers ? { requestInit: { headers: cfg.headers } } : undefined,
-          );
-
-          await client.connect(transport);
-        }
-
-        const listed = await client.listTools();
-        const allowed = cfg.allowedTools?.length
-          ? new Set(cfg.allowedTools)
-          : null;
-        let count = 0;
-
-        for (const tool of listed.tools) {
-          if (allowed && !allowed.has(tool.name)) {
-            continue;
-          }
-
-          const exposedName = `mcp__${cfg.name}__${tool.name}`;
-
-          this.#tools.set(exposedName, {
-            exposedName,
-            serverName: cfg.name,
-            toolName: tool.name,
-            description: tool.description ?? `${cfg.name}:${tool.name}`,
-            inputSchema: tool.inputSchema ?? {
-              type: "object",
-              properties: {},
-            },
-          });
-          count++;
-        }
-
-        this.#clients.set(cfg.name, client);
-        this.#statuses.push({
-          name: cfg.name,
-          transport: cfg.transport,
-          connected: true,
-          toolCount: count,
-        });
-        this.#logger.info("MCP server connected", {
-          name: cfg.name,
-          tools: count,
-        });
-      } catch (error) {
-        const msg = errorMessage(error);
-
-        this.#statuses.push({
-          name: cfg.name,
-          transport: cfg.transport,
-          connected: false,
-          toolCount: 0,
-          error: msg,
-        });
-        this.#logger.warn("MCP connection failed", {
-          name: cfg.name,
-          error: msg,
-        });
-      }
-    }
+    this.#statuses = await Promise.all(configs.map((c) => this.#connectOne(c)));
   }
 
   public async call(
@@ -154,12 +57,7 @@ export class McpHub {
       throw new Error(`MCP server ${entry.serverName} is not connected`);
     }
 
-    const result = await client.callTool({
-      name: entry.toolName,
-      arguments: args,
-    });
-
-    return result;
+    return client.callTool({ name: entry.toolName, arguments: args });
   }
 
   public async close(): Promise<void> {
@@ -167,6 +65,99 @@ export class McpHub {
 
     this.#clients.clear();
     this.#tools.clear();
-    await Promise.allSettled(clients.map((client) => client.close()));
+    await Promise.allSettled(clients.map((c) => c.close()));
+  }
+
+  async #connectOne(cfg: McpServerConfig): Promise<McpServerStatus> {
+    if (!cfg.enabled) {
+      return {
+        name: cfg.name,
+        transport: cfg.transport,
+        connected: false,
+        toolCount: 0,
+        error: "已禁用",
+      };
+    }
+
+    try {
+      const client = new Client(
+        { name: "berry", version: "0.1.0" },
+        { capabilities: {} },
+      );
+
+      if (cfg.transport === "stdio") {
+        if (!cfg.command) {
+          throw new Error("stdio server requires command");
+        }
+
+        await client.connect(
+          new StdioClientTransport({
+            command: cfg.command,
+            args: cfg.args ?? [],
+          }),
+        );
+      } else {
+        if (!cfg.url) {
+          throw new Error("http server requires url");
+        }
+
+        await client.connect(
+          new StreamableHTTPClientTransport(
+            new URL(cfg.url),
+            cfg.headers ? { requestInit: { headers: cfg.headers } } : undefined,
+          ),
+        );
+      }
+
+      const allowed = cfg.allowedTools?.length
+        ? new Set(cfg.allowedTools)
+        : null;
+      let count = 0;
+
+      for (const tool of (await client.listTools()).tools) {
+        if (allowed && !allowed.has(tool.name)) {
+          continue;
+        }
+
+        const exposedName = `mcp__${cfg.name}__${tool.name}`;
+
+        this.#tools.set(exposedName, {
+          exposedName,
+          serverName: cfg.name,
+          toolName: tool.name,
+          description: tool.description ?? `${cfg.name}:${tool.name}`,
+          inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+        });
+        count++;
+      }
+
+      this.#clients.set(cfg.name, client);
+      this.#logger.info("MCP server connected", {
+        name: cfg.name,
+        tools: count,
+      });
+
+      return {
+        name: cfg.name,
+        transport: cfg.transport,
+        connected: true,
+        toolCount: count,
+      };
+    } catch (error) {
+      const msg = errorMessage(error);
+
+      this.#logger.warn("MCP connection failed", {
+        name: cfg.name,
+        error: msg,
+      });
+
+      return {
+        name: cfg.name,
+        transport: cfg.transport,
+        connected: false,
+        toolCount: 0,
+        error: msg,
+      };
+    }
   }
 }

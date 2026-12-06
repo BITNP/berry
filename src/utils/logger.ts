@@ -1,7 +1,4 @@
-import { Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
-
-import pino from "pino";
 
 import type { AdminEvent, LogEntry, LogLevel } from "../types.ts";
 
@@ -30,12 +27,20 @@ export class EventBus {
 }
 
 const activeHubs = new Set<LogHub>();
+const MAX_LOG_BUFFER = 2000;
+const SENSITIVE_KEYS = new Set([
+  "apikey",
+  "authorization",
+  "password",
+  "secret",
+  "token",
+]);
 
-function redactString(input: string, secrets: string[]): string {
+function redactString(input: string, secrets: readonly string[]): string {
   let out = input;
 
   for (const secret of secrets) {
-    if (secret && secret.length >= 4) {
+    if (secret.length >= 4) {
       out = out.replaceAll(secret, "[已脱敏]");
     }
   }
@@ -43,9 +48,9 @@ function redactString(input: string, secrets: string[]): string {
   return out;
 }
 
-function redactSecretValues(
+function redactValue(
   value: unknown,
-  secrets: string[],
+  secrets: readonly string[],
   depth = 0,
 ): unknown {
   if (depth > 5) {
@@ -57,14 +62,16 @@ function redactSecretValues(
   }
 
   if (Array.isArray(value)) {
-    return value.map((item) => redactSecretValues(item, secrets, depth + 1));
+    return value.map((item) => redactValue(item, secrets, depth + 1));
   }
 
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
 
     for (const [key, item] of Object.entries(value)) {
-      out[key] = redactSecretValues(item, secrets, depth + 1);
+      out[key] = SENSITIVE_KEYS.has(key.toLowerCase())
+        ? "[已脱敏]"
+        : redactValue(item, secrets, depth + 1);
     }
 
     return out;
@@ -77,56 +84,15 @@ function collectSecrets(): string[] {
   const secrets: string[] = [];
 
   for (const hub of activeHubs) {
-    for (const secret of hub.secrets()) {
-      if (secret) {
-        secrets.push(secret);
+    for (const s of hub.secrets()) {
+      if (s && s.length >= 4) {
+        secrets.push(s);
       }
     }
   }
 
   return secrets;
 }
-
-const LEVEL_NAMES: Record<number, LogLevel> = {
-  20: "debug",
-  30: "info",
-  40: "warn",
-  50: "error",
-};
-
-interface ParsedPinoLine {
-  level: LogLevel;
-  time: number;
-  scope: string;
-  message: string;
-  context: Record<string, unknown>;
-}
-
-function parsePinoLine(raw: string): ParsedPinoLine {
-  const {
-    level: rawLevel,
-    time,
-    scope,
-    msg,
-    ...context
-  } = JSON.parse(raw) as {
-    level: number;
-    time: number;
-    scope: string;
-    msg: string;
-    [key: string]: unknown;
-  };
-
-  return {
-    level: LEVEL_NAMES[rawLevel] ?? "info",
-    time,
-    scope,
-    message: msg,
-    context,
-  };
-}
-
-const MAX_LOG_BUFFER = 2000;
 
 export class LogHub {
   #events: EventBus;
@@ -235,26 +201,6 @@ export class LogHub {
     activeHubs.delete(this);
   }
 }
-
-const memorySink = new Writable({
-  write(chunk, _encoding, callback) {
-    try {
-      const line = String(chunk).trim();
-
-      if (line) {
-        const { level, scope, message, context, time } = parsePinoLine(line);
-
-        for (const hub of activeHubs) {
-          hub.pushRaw(level, scope, message, context, time);
-        }
-      }
-    } catch {
-      // Ignore malformed log chunks.
-    }
-
-    callback();
-  },
-});
 
 const ANSI = {
   reset: "\x1B[0m",
@@ -522,54 +468,18 @@ export function printStartupBanner(info: {
   process.stdout.write(`${lines.join("\n")}\n`);
 }
 
-const prettyStream =
-  process.env.BERRY_LOG_JSON === "true"
-    ? process.stdout
-    : new Writable({
-        write(chunk, _encoding, callback) {
-          try {
-            const raw = String(chunk).trim();
-
-            if (raw) {
-              process.stdout.write(formatPrettyLogLine(parsePinoLine(raw)));
-            }
-          } catch {
-            process.stdout.write(chunk);
-          }
-
-          callback();
-        },
-      });
-
-const SENSITIVE_REDACT_PATHS = [
-  "apiKey",
-  "password",
-  "secret",
-  "token",
-  "authorization",
-  "Authorization",
-].flatMap((key) => [key, `*.${key}`, `*.*.${key}`]);
-
-const rootPino = pino(
-  {
-    level: process.env.BERRY_LOG_LEVEL === "debug" ? "debug" : "info",
-    base: undefined,
-    redact: {
-      paths: SENSITIVE_REDACT_PATHS,
-      censor: "[已脱敏]",
-    },
-  },
-  pino.multistream([
-    { level: "debug", stream: prettyStream },
-    { level: "debug", stream: memorySink },
-  ]),
-);
+const LOG_LEVEL_NUM: Record<LogLevel, number> = {
+  debug: 20,
+  info: 30,
+  warn: 40,
+  error: 50,
+};
 
 export class Logger {
-  #child: pino.Logger;
+  #scope: string;
 
   constructor(scope: string) {
-    this.#child = rootPino.child({ scope });
+    this.#scope = scope;
   }
 
   public info(message: string, meta?: Record<string, unknown>): void {
@@ -595,16 +505,37 @@ export class Logger {
     message: string,
     meta?: Record<string, unknown>,
   ): void {
+    const time = Date.now();
     const secrets = collectSecrets();
     const safeMessage = redactString(message, secrets);
-    const safeMeta = meta
-      ? (redactSecretValues(meta, secrets) as Record<string, unknown>)
-      : undefined;
+    const context = meta
+      ? (redactValue(meta, secrets) as Record<string, unknown>)
+      : {};
 
-    if (safeMeta && Object.keys(safeMeta).length > 0) {
-      this.#child[level](safeMeta, safeMessage);
+    for (const hub of activeHubs) {
+      hub.pushRaw(level, this.#scope, safeMessage, context, time);
+    }
+
+    if (process.env.BERRY_LOG_JSON === "true") {
+      process.stdout.write(
+        `${JSON.stringify({
+          level: LOG_LEVEL_NUM[level],
+          time,
+          scope: this.#scope,
+          ...context,
+          msg: safeMessage,
+        })}\n`,
+      );
     } else {
-      this.#child[level](safeMessage);
+      process.stdout.write(
+        formatPrettyLogLine({
+          time,
+          level,
+          scope: this.#scope,
+          message: safeMessage,
+          context,
+        }),
+      );
     }
   }
 }

@@ -10,7 +10,6 @@ import {
   NFormItem,
   NInput,
   NModal,
-  NPopconfirm,
   NSelect,
   NSpace,
   NSwitch,
@@ -19,6 +18,12 @@ import {
   useMessage,
 } from "naive-ui";
 import { h, ref } from "vue";
+
+import {
+  renderDeleteButton,
+  renderEditButton,
+  renderRowActions,
+} from "../../utils/table.ts";
 
 export interface McpServerFormRow {
   name: string;
@@ -50,44 +55,26 @@ const props = defineProps<{
   statuses: McpStatusRow[];
   tools: McpToolRow[];
 }>();
-
 const servers = defineModel<McpServerFormRow[]>("servers", { required: true });
 
 const message = useMessage();
 const modalOpen = ref(false);
 const editingIndex = ref<number | null>(null);
-const form = ref<{
-  name: string;
-  enabled: boolean;
-  transport: "stdio" | "http";
-  command: string;
-  args: string[];
-  url: string;
-  headersList: { key: string; value: string }[];
-  allowedTools: string[];
-}>({
+const emptyForm = () => ({
   name: "",
   enabled: true,
-  transport: "http",
+  transport: "http" as "stdio" | "http",
   command: "",
-  args: [],
+  args: [] as string[],
   url: "",
-  headersList: [],
-  allowedTools: [],
+  headersList: [] as { key: string; value: string }[],
+  allowedTools: [] as string[],
 });
+const form = ref(emptyForm());
 
 function openCreate() {
   editingIndex.value = null;
-  form.value = {
-    name: "",
-    enabled: true,
-    transport: "http",
-    command: "",
-    args: [],
-    url: "",
-    headersList: [],
-    allowedTools: [],
-  };
+  form.value = emptyForm();
   modalOpen.value = true;
 }
 
@@ -166,24 +153,16 @@ function saveModal() {
     entry.allowedTools = [...form.value.allowedTools];
   }
 
-  if (editingIndex.value === null) {
-    servers.value = [...servers.value, entry];
-  } else {
-    servers.value = servers.value.map((item, idx) =>
-      idx === editingIndex.value ? entry : item,
-    );
-  }
+  servers.value =
+    editingIndex.value === null
+      ? [...servers.value, entry]
+      : servers.value.map((item, i) =>
+          i === editingIndex.value ? entry : item,
+        );
 
   modalOpen.value = false;
-  message.info("已更新列表，请点击右上角「保存全部设置」应用连接");
+  message.info("已更新列表，点击右上角「保存设置」应用连接");
 }
-
-function removeServer(idx: number) {
-  servers.value = servers.value.filter((_item, i) => i !== idx);
-}
-
-const findStatus = (name: string) =>
-  props.statuses.find((s) => s.name === name);
 
 const serverColumns: DataTableColumns<McpServerFormRow> = [
   {
@@ -218,7 +197,7 @@ const serverColumns: DataTableColumns<McpServerFormRow> = [
         return h(NTag, { size: "small" }, { default: () => "已禁用" });
       }
 
-      const st = findStatus(row.name);
+      const st = props.statuses.find((s) => s.name === row.name);
 
       if (!st) {
         return h(
@@ -228,18 +207,13 @@ const serverColumns: DataTableColumns<McpServerFormRow> = [
         );
       }
 
-      if (st.connected) {
-        return h(
-          NTag,
-          { size: "small", type: "success" },
-          { default: () => `在线（${st.toolCount} 工具）` },
-        );
-      }
-
       return h(
         NTag,
-        { size: "small", type: "error" },
-        { default: () => st.error || "离线" },
+        { size: "small", type: st.connected ? "success" : "error" },
+        {
+          default: () =>
+            st.connected ? `在线（${st.toolCount} 工具）` : st.error || "离线",
+        },
       );
     },
   },
@@ -247,31 +221,15 @@ const serverColumns: DataTableColumns<McpServerFormRow> = [
     title: "操作",
     key: "actions",
     width: 112,
-    render: (_row, index) =>
-      h("div", { class: "table-actions" }, [
-        h(
-          NButton,
-          { size: "tiny", quaternary: true, onClick: () => openEdit(index) },
-          { default: () => "编辑" },
-        ),
-        h(
-          NPopconfirm,
-          { onPositiveClick: () => removeServer(index) },
-          {
-            trigger: () =>
-              h(
-                NButton,
-                {
-                  "size": "tiny",
-                  "quaternary": true,
-                  "type": "error",
-                  "aria-label": "移除",
-                  "title": "移除",
-                },
-                { icon: () => h(Trash2, { size: 13 }) },
-              ),
-            default: () => "从配置中移除该 MCP 服务？",
+    render: (_row, idx) =>
+      renderRowActions([
+        renderEditButton(() => openEdit(idx)),
+        renderDeleteButton(
+          "从配置中移除该 MCP 服务？",
+          () => {
+            servers.value = servers.value.filter((_, i) => i !== idx);
           },
+          "移除",
         ),
       ]),
   },
@@ -301,11 +259,11 @@ const toolColumns: DataTableColumns<McpToolRow> = [
 </script>
 
 <template>
-  <div class="mcp-stack">
+  <div class="stack-md">
     <NCard size="small" :title="`已配置服务（${servers.length}）`">
       <template #header-extra>
         <NSpace align="center" :size="10">
-          <NText class="sub-note" depth="3">保存全部设置后热重载</NText>
+          <NText class="sub-note" depth="3">保存设置后热重载</NText>
           <NButton size="small" type="primary" @click="openCreate">
             <template #icon>
               <Plus :size="14" />
@@ -314,7 +272,6 @@ const toolColumns: DataTableColumns<McpToolRow> = [
           </NButton>
         </NSpace>
       </template>
-
       <NDataTable
         :columns="serverColumns"
         :data="servers"
@@ -341,7 +298,7 @@ const toolColumns: DataTableColumns<McpToolRow> = [
     >
       <NForm label-placement="top" size="small">
         <div class="form-grid-2">
-          <NFormItem label="服务标识符（英文/数字/连字符）">
+          <NFormItem label="服务标识符">
             <NInput v-model:value="form.name" placeholder="例如 outline-docs" />
           </NFormItem>
           <NFormItem label="传输方式">
@@ -410,7 +367,7 @@ const toolColumns: DataTableColumns<McpToolRow> = [
           </NFormItem>
         </template>
 
-        <NFormItem label="允许暴露的工具白名单（留空则全部放行）">
+        <NFormItem label="允许暴露的工具白名单（留空全部放行）">
           <NDynamicTags v-model:value="form.allowedTools" />
         </NFormItem>
 
@@ -422,23 +379,3 @@ const toolColumns: DataTableColumns<McpToolRow> = [
     </NModal>
   </div>
 </template>
-
-<style scoped>
-.mcp-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.form-grid-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 14px;
-}
-
-@media (max-width: 700px) {
-  .form-grid-2 {
-    grid-template-columns: 1fr;
-  }
-}
-</style>

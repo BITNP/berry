@@ -8,6 +8,13 @@ import { formatDateTime } from "../utils/time.ts";
 import { runChatToolLoop } from "./loop.ts";
 import { ModelIds } from "./model-ids.ts";
 
+const SYSTEM_PROMPT = [
+  "你是树莓娘的静默记忆助手，只维护轻量长期记忆（非知识库），不向群聊发言。",
+  "【允许 4 类】：1) 行为/发言/群活跃度或互动规则；2) 成员称呼/外号/QQ身份映射、群别称；3) 稳定偏好；4) 带 ttlDays/expiresAt 的极简短期提醒。",
+  '【严禁写入】：架构、技术方案、脑暴待办、SOP、故障跟进、会议纪要一律跳过并输出 {"done":true}。',
+  '【归属去重】：跨群规则与群别称写 scope="global"；单群写 scope="chat"+targetRef；个人写 scope="user"+userRef；复用原 key 覆盖。结束后输出 {"done":true}。',
+].join("\n");
+
 export async function extractMemoryFromMessage(
   services: AgentServices,
   chatKey: ChatKey,
@@ -16,22 +23,19 @@ export async function extractMemoryFromMessage(
 ): Promise<void> {
   const { store, directory } = services;
   const settings = services.getSettings();
-  const message = await store.messages.get(messageId);
+  const [message, head] = await Promise.all([
+    store.messages.get(messageId),
+    store.conversations.head(),
+  ]);
 
-  if (message?.recalledAt !== null) {
+  if (message?.recalledAt !== null || message.id <= head.afterMessageId) {
     return;
   }
 
-  const conversation = await store.conversations.open();
-
-  if (message.id <= conversation.afterMessageId) {
-    return;
-  }
-
-  const [context, memoryIndex, identityUser, allChats] = await Promise.all([
+  const [context, memIndex, identityUser, allChats] = await Promise.all([
     store.messages.recent(chatKey, 12, {
       beforeId: message.id,
-      afterId: conversation.afterMessageId,
+      afterId: head.afterMessageId,
     }),
     store.memories.index(chatKey, message.userId),
     directory.byQQ(message.userId).catch(() => null),
@@ -45,31 +49,17 @@ export async function extractMemoryFromMessage(
   const currentChat = allChats.find((c) => c.chatKey === chatKey) ?? null;
   const ids = new ModelIds()
     .seedChats(allChats)
-    .seedUsers(context.map((item) => item.userId));
-  const userRef = ids.userRef(message.userId);
+    .seedUsers(context.map((m) => m.userId));
   const chatRef = currentChat
     ? currentChat.kind === "group"
       ? ids.groupRef(currentChat.chatId)
       : ids.userRef(currentChat.chatId)
     : undefined;
-  const knownGroups = allChats
-    .filter((c) => c.kind === "group")
-    .map((c) => ({
-      targetRef: ids.groupRef(c.chatId),
-      title: c.title,
-    }));
-  const memoryTool = memoryManageTool.bind({
-    services,
-    actor: {
-      chatKey,
-      senderQQ: message.userId,
-      actorSubject: identityUser?.subject ?? null,
-      actorName: identityUser?.name ?? message.senderName,
-      role,
-      triggerMessageId: message.id,
-    },
+  const renderOpts = {
+    botQQ: settings.bot.botQQ,
+    botName: settings.bot.names[0],
     ids,
-  });
+  };
 
   await runChatToolLoop({
     purpose: "memory_update",
@@ -78,12 +68,7 @@ export async function extractMemoryFromMessage(
     messageIds: [messageId],
     settings,
     store,
-    systemPrompt: [
-      "你是树莓娘的静默记忆助手，只负责维护每轮自动注入上下文的轻量长期记忆（不是知识库），不向群聊发言。",
-      "【允许写入的 4 类轻量记忆】：1) 树莓娘行为/发言/群活跃度或互动规则；2) 成员称呼/外号/QQ身份映射、群别称（如“网协大群”对应哪个群）；3) 成员或管理员稳定个人偏好；4) 极简且有时效的短期提醒/排期（必须设置 ttlDays 或 expiresAt）。",
-      '【严禁写入的知识库内容】：项目架构设计、技术方案讨论、功能脑暴/优化待办、工作流程规范（SOP）、漏洞或故障跟进、会议纪要、协作空间说明等长篇参考资料属于 Bunko 知识库或公会看板，宁缺毋滥，遇到此类内容直接跳过不写并输出 {"done":true}。',
-      '【精准归属与去重】：适用于全网协/全校/多群通用的规则、组织信息、群别称映射（如“大群=网络开拓者协会2026”）、跨群通用的树莓娘行为习惯写 scope="global"；仅针对某一个群的活跃度/风格或单群约定必须写 scope="chat" 并传 knownGroups 中对应群的 targetRef（禁止误写成 scope="global"）；针对特定人的称呼或偏好用 scope="user" 并传 userRef；已有同类主题时复用原 key 覆盖更新；summary 一句话说清核心，content 保持精炼不堆砌流水账。结束后输出 {"done":true}。',
-    ].join("\n"),
+    systemPrompt: SYSTEM_PROMPT,
     history: [],
     userContent: JSON.stringify({
       now: formatDateTime(Date.now(), settings.bot.timezone),
@@ -94,28 +79,39 @@ export async function extractMemoryFromMessage(
         ...(chatRef ? { targetRef: chatRef } : {}),
         title: currentChat?.title ?? "",
       },
-      ...(knownGroups.length > 0 ? { knownGroups } : {}),
+      knownGroups: allChats
+        .filter((c) => c.kind === "group")
+        .map((c) => ({ targetRef: ids.groupRef(c.chatId), title: c.title })),
       sourceMessage: {
-        userRef,
+        userRef: ids.userRef(message.userId),
         senderName: message.senderName,
-        text: renderMessageTextForModel(message, {
-          botQQ: settings.bot.botQQ,
-          botName: settings.bot.names[0],
-          ids,
-        }),
+        text: renderMessageTextForModel(message, renderOpts),
       },
       recentContext: context.map((m) => ({
         userRef: ids.userRef(m.userId),
         senderName: m.senderName,
-        text: renderMessageTextForModel(m, {
-          botQQ: settings.bot.botQQ,
-          botName: settings.bot.names[0],
-          ids,
-        }).slice(0, 400),
+        text: renderMessageTextForModel(m, renderOpts).slice(0, 400),
       })),
-      memoryIndex,
+      memoryIndex: {
+        global: memIndex.global,
+        chat: memIndex.chat,
+        user: memIndex.user,
+      },
     }),
-    tools: [memoryTool],
+    tools: [
+      memoryManageTool.bind({
+        services,
+        actor: {
+          chatKey,
+          senderQQ: message.userId,
+          actorSubject: identityUser?.subject ?? null,
+          actorName: identityUser?.name ?? message.senderName,
+          role,
+          triggerMessageId: message.id,
+        },
+        ids,
+      }),
+    ],
     maxRounds: 6,
     thinkingEffort: resolveThinkingEffort(settings, "memory_update"),
   });

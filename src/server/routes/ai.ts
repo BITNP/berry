@@ -3,10 +3,15 @@ import { createError, defineEventHandler } from "h3";
 import { Type } from "typebox";
 
 import type { BerryApp } from "../../app.ts";
-import { idParamSchema, parseBody, parseParams, parseQuery } from "../http.ts";
-import { buildAiTraces, buildMessageTrace } from "../traces.ts";
-
-const nonBlankString = Type.String({ minLength: 1, pattern: "\\S" });
+import {
+  idParamSchema,
+  nonBlankString,
+  parseBody,
+  parseParams,
+  parseQuery,
+  stringIdParamSchema,
+} from "../http.ts";
+import { buildAiTraces, buildMessageTrace, buildTraceById } from "../traces.ts";
 
 const gateQuerySchema = Type.Object({
   action: Type.Optional(
@@ -61,10 +66,6 @@ const jobsQuerySchema = Type.Object({
   limit: Type.Integer({ minimum: 1, maximum: 200, default: 100 }),
 });
 
-const deliveriesQuerySchema = Type.Object({
-  limit: Type.Integer({ minimum: 1, maximum: 200, default: 100 }),
-});
-
 const aiTracesQuerySchema = Type.Object({
   chatKey: Type.Optional(Type.String()),
   status: Type.Optional(
@@ -80,6 +81,7 @@ const aiTracesQuerySchema = Type.Object({
   purpose: Type.Optional(Type.String()),
   search: Type.Optional(Type.String()),
   limit: Type.Integer({ minimum: 1, maximum: 120, default: 60 }),
+  summary: Type.Optional(Type.Boolean()),
 });
 
 const tapeQuerySchema = Type.Object({
@@ -87,6 +89,10 @@ const tapeQuerySchema = Type.Object({
   limit: Type.Integer({ minimum: 1, maximum: 500, default: 200 }),
   beforeId: Type.Optional(Type.Integer({ minimum: 1 })),
   afterId: Type.Optional(Type.Integer({ minimum: 1 })),
+});
+
+const usageQuerySchema = Type.Object({
+  days: Type.Integer({ minimum: 1, maximum: 90, default: 30 }),
 });
 
 const dryRunBodySchema = Type.Object({
@@ -106,18 +112,14 @@ const dryRunBodySchema = Type.Object({
 export function registerAiRoutes(router: Router, berry: BerryApp): void {
   router.get(
     "/api/admin/gate-decisions",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const query = await parseQuery(event, gateQuerySchema);
-
-      return berry.store.gate.list(query);
-    }),
+    defineEventHandler(async (event) =>
+      berry.store.gate.list(await parseQuery(event, gateQuerySchema)),
+    ),
   );
 
   router.post(
     "/api/admin/gate-decisions/dry-run",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const body = await parseBody(
         event,
         dryRunBodySchema,
@@ -136,28 +138,41 @@ export function registerAiRoutes(router: Router, berry: BerryApp): void {
 
   router.get(
     "/api/admin/llm-calls",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const query = await parseQuery(event, llmCallsQuerySchema);
-
-      return berry.store.usage.listRecent(query);
-    }),
+    defineEventHandler(async (event) =>
+      berry.store.usage.listRecent(
+        await parseQuery(event, llmCallsQuerySchema),
+      ),
+    ),
   );
 
   router.get(
     "/api/admin/ai/traces",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const query = await parseQuery(event, aiTracesQuerySchema);
+    defineEventHandler(async (event) =>
+      buildAiTraces(berry, await parseQuery(event, aiTracesQuerySchema)),
+    ),
+  );
 
-      return buildAiTraces(berry, query);
+  router.get(
+    "/api/admin/ai/traces/:id",
+    defineEventHandler(async (event) => {
+      const { id } = await parseParams(
+        event,
+        stringIdParamSchema,
+        "无效的追踪编号",
+      );
+      const trace = await buildTraceById(berry, id);
+
+      if (!trace) {
+        throw createError({ statusCode: 404, message: "追踪记录不存在" });
+      }
+
+      return trace;
     }),
   );
 
   router.get(
     "/api/admin/messages/:id/trace",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { id } = await parseParams(event, idParamSchema, "无效的消息编号");
       const trace = await buildMessageTrace(berry, id);
 
@@ -171,33 +186,24 @@ export function registerAiRoutes(router: Router, berry: BerryApp): void {
 
   router.get(
     "/api/admin/conversation",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-
-      return berry.store.conversations.open();
-    }),
+    defineEventHandler(() => berry.store.conversations.open()),
   );
 
   router.post(
     "/api/admin/conversation/reset",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const afterId = await berry.store.messages.maxId();
-
-      return berry.store.conversations.reset(afterId);
-    }),
+    defineEventHandler(async () =>
+      berry.store.conversations.reset(await berry.store.messages.maxId()),
+    ),
   );
 
   router.get(
     "/api/admin/tape",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const query = await parseQuery(event, tapeQuerySchema);
-      const entries = await berry.store.conversations.listEntries(query);
 
       return {
         tapeId: query.tapeId,
-        entries,
+        entries: await berry.store.conversations.listEntries(query),
       };
     }),
   );
@@ -205,42 +211,35 @@ export function registerAiRoutes(router: Router, berry: BerryApp): void {
   router.get(
     "/api/admin/usage",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const todayUsage = await berry.store.usage.todaySummary(
-        berry.settings.bot.timezone,
-      );
+      const { days } = await parseQuery(event, usageQuerySchema);
+      const [todayUsage, buckets] = await Promise.all([
+        berry.store.usage.todaySummary(berry.settings.bot.timezone),
+        berry.store.usage.dailySummary(days),
+      ]);
 
-      return {
-        todayUsage,
-        buckets: await berry.store.usage.dailySummary(30),
-      };
+      return { todayUsage, buckets };
     }),
   );
 
   router.get(
     "/api/admin/jobs",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const q = await parseQuery(event, jobsQuerySchema);
-      const kindsFilter = q.kind
-        ? undefined
-        : q.lane
-          ? berry.jobs.kindsForLane(q.lane)
-          : undefined;
-
+      const kinds =
+        !q.kind && q.lane ? berry.jobs.kindsForLane(q.lane) : undefined;
       const [rows, counts] = await Promise.all([
         berry.store.jobs.list({
           limit: q.limit,
           kind: q.kind,
-          kinds: kindsFilter,
+          kinds,
           state: q.state,
           chatKey: q.chatKey,
         }),
         berry.store.jobs.counts(berry.jobs.kindsForLane("background")),
       ]);
-
-      const msgIds = berry.jobs.collectMessageIds(rows);
-      const msgRows = await berry.store.messages.getByIds(msgIds);
+      const msgRows = await berry.store.messages.getByIds(
+        berry.jobs.collectMessageIds(rows),
+      );
       const messagesById = new Map(msgRows.map((m) => [m.id, m]));
 
       return {
@@ -256,37 +255,34 @@ export function registerAiRoutes(router: Router, berry: BerryApp): void {
 
   router.post(
     "/api/admin/jobs/retry-failed",
-    defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const count = await berry.store.jobs.retryAllFailed();
+    defineEventHandler(async () => {
+      const retried = await berry.store.jobs.retryAllFailed();
 
-      if (count > 0) {
+      if (retried > 0) {
         berry.worker.wake();
       }
 
-      return { retried: count };
+      return { retried };
     }),
   );
 
   router.post(
     "/api/admin/jobs/:id/retry",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { id } = await parseParams(event, idParamSchema, "无效的任务编号");
-      const ok = await berry.store.jobs.retry(id);
+      const retried = await berry.store.jobs.retry(id);
 
-      if (ok) {
+      if (retried) {
         berry.worker.wake();
       }
 
-      return { retried: ok };
+      return { retried };
     }),
   );
 
   router.post(
     "/api/admin/jobs/:id/cancel",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
       const { id } = await parseParams(event, idParamSchema, "无效的任务编号");
 
       return { cancelled: await berry.store.jobs.cancel(id) };
@@ -296,10 +292,14 @@ export function registerAiRoutes(router: Router, berry: BerryApp): void {
   router.get(
     "/api/admin/deliveries",
     defineEventHandler(async (event) => {
-      await berry.auth.requireAdmin(event);
-      const query = await parseQuery(event, deliveriesQuerySchema);
+      const { limit } = await parseQuery(
+        event,
+        Type.Object({
+          limit: Type.Integer({ minimum: 1, maximum: 200, default: 100 }),
+        }),
+      );
 
-      return { items: await berry.store.deliveries.list(query.limit) };
+      return { items: await berry.store.deliveries.list(limit) };
     }),
   );
 }

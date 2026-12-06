@@ -7,7 +7,7 @@ import { defineTool } from "./define.ts";
 export const inspectMediaTool = defineTool({
   name: "inspect_media",
   description:
-    "查看消息附带的图片识图结论、语音转写文本或合并转发内容，或按需对原图做高精度细节读图。当上下文中的 [图片内容 #N: 摘要] 细节不足（如需要核对截图中的小字、完整代码/报错堆栈、表格数值或局部画面）时，直接传 assetId（即 #N）和 question（想看清的具体问题/关注点）即可让视觉模型重新细看原图；也支持按 quoteRef / messageId 查询，inspectNow=true 时立即触发未完成的识别。",
+    "查看图片识图、语音转写或合并转发内容，或对原图高精度细节读图。上下文 [图片内容 #N: 摘要] 细节不足时传 assetId=N 与 question 即可重新细看原图；也支持 quoteRef / messageId 与 inspectNow=true。",
   parameters: Type.Object(
     {
       assetId: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -21,7 +21,6 @@ export const inspectMediaTool = defineTool({
   ),
   execute: async (args, ctx) => {
     const { store, media } = ctx.services;
-    const { ids } = ctx;
     const question = args.question?.trim() || null;
 
     if (args.assetId !== undefined) {
@@ -31,11 +30,10 @@ export const inspectMediaTool = defineTool({
         throw new Error(`未找到附件 #${args.assetId}`);
       }
 
-      const parsedChat = parseChatKey(existing.chatKey);
+      const parsed = parseChatKey(existing.chatKey);
 
-      assertCanReadChat(ctx, parsedChat.kind, parsedChat.chatId);
+      assertCanReadChat(ctx, parsed.kind, parsed.chatId);
       await media.waitForMessages([existing.messageId]);
-
       let asset = (await store.assets.get(existing.id)) ?? existing;
 
       if (question) {
@@ -65,22 +63,21 @@ export const inspectMediaTool = defineTool({
     let verifiedChat = false;
 
     if (!targetId && args.quoteRef) {
-      const meta = ids.resolveMessageMeta(args.quoteRef);
-      let lookupKey: string;
+      const meta = ctx.ids.resolveMessageMeta(args.quoteRef);
+      const lookupKey = meta.chatKey
+        ? (() => {
+            const p = parseChatKey(meta.chatKey);
 
-      if (meta.chatKey) {
-        const parsedLookup = parseChatKey(meta.chatKey);
+            assertCanReadChat(ctx, p.kind, p.chatId);
 
-        assertCanReadChat(ctx, parsedLookup.kind, parsedLookup.chatId);
-        lookupKey = meta.chatKey;
-      } else {
-        lookupKey = resolveAuthorizedChat(ctx, args.targetRef).targetChatKey;
-      }
+            return meta.chatKey;
+          })()
+        : resolveAuthorizedChat(ctx, args.targetRef).targetChatKey;
 
       verifiedChat = true;
-      const msg = await store.messages.findByOnebotId(lookupKey, meta.rawId);
-
-      targetId = msg?.id ?? null;
+      targetId =
+        (await store.messages.findByOnebotId(lookupKey, meta.rawId))?.id ??
+        null;
     }
 
     if (!targetId) {
@@ -101,7 +98,7 @@ export const inspectMediaTool = defineTool({
     let assets = await store.assets.listForMessage(targetId);
 
     if (question) {
-      const images = assets.filter((asset) => asset.kind === "image");
+      const images = assets.filter((a) => a.kind === "image");
 
       if (images.length === 0) {
         throw new Error("该消息不包含图片附件，无法进行细节读图");

@@ -1,7 +1,5 @@
 import { randomUUID } from "node:crypto";
 
-import type { Selectable } from "kysely";
-
 import type { AccessRole } from "../identity/permissions.ts";
 import type {
   ConversationRecord,
@@ -12,40 +10,50 @@ import type {
   TurnMessage,
 } from "../types.ts";
 import type { EventBus } from "../utils/logger.ts";
-import type { BerryDatabase } from "./database.ts";
-import type { BerryDb, BerryTables } from "./schema.ts";
+import type { BerryDatabase, SqlRow } from "./db.ts";
+import { SqlWhere, mapRow, placeholders, uniquePositiveInts } from "./db.ts";
 
-const GLOBAL_CONVERSATION_KEY = "global";
+const GLOBAL_KEY = "global";
 
-function decodeTapeEntry(
-  row: Selectable<BerryTables["tape_entries"]>,
-): TapeEntryRecord {
+export interface ConversationHead {
+  chatKey: string;
+  sessionId: string;
+  summary: string;
+  afterMessageId: number;
+  updatedAt: number;
+}
+
+const INSERT_TAPE_SQL =
+  "INSERT INTO tape_entries (tape_id, kind, turn_id, chat_key, role, payload_json, sidecar_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+
+function decodeTapeEntry(row: SqlRow): TapeEntryRecord {
+  const payload = JSON.parse(String(row.payload_json)) as unknown;
+  const base = {
+    id: Number(row.id),
+    tapeId: String(row.tape_id),
+    turnId: String(row.turn_id),
+    chatKey: String(row.chat_key),
+    createdAt: Number(row.created_at),
+  };
+
   if (row.kind === "anchor") {
     return {
-      id: row.id,
-      tapeId: row.tape_id,
+      ...base,
       kind: "anchor",
-      turnId: row.turn_id,
-      chatKey: row.chat_key,
       role: "anchor",
-      anchor: JSON.parse(row.payload_json) as TapeAnchorPayload,
+      anchor: payload as TapeAnchorPayload,
       sidecarId: null,
-      createdAt: row.created_at,
     };
   }
 
-  const message = JSON.parse(row.payload_json) as TurnMessage;
+  const message = payload as TurnMessage;
 
   return {
-    id: row.id,
-    tapeId: row.tape_id,
+    ...base,
     kind: "message",
-    turnId: row.turn_id,
-    chatKey: row.chat_key,
     role: message.role,
     message,
-    sidecarId: row.sidecar_id ?? null,
-    createdAt: row.created_at,
+    sidecarId: (row.sidecar_id as string | null) ?? null,
   };
 }
 
@@ -55,186 +63,126 @@ function extractSidecarId(msg: TurnMessage): string | null {
   }
 
   try {
-    const parsed = JSON.parse(msg.content) as {
-      result?: { sidecarId?: unknown };
-    };
+    const id = (JSON.parse(msg.content) as { result?: { sidecarId?: unknown } })
+      .result?.sidecarId;
 
-    return typeof parsed.result?.sidecarId === "string" &&
-      parsed.result.sidecarId.trim()
-      ? parsed.result.sidecarId.trim()
-      : null;
+    return typeof id === "string" && id.trim() ? id.trim() : null;
   } catch {
     return null;
   }
 }
 
+// Project Tape messages for non-admin scopes without exposing privileged tool transcripts.
+function projectMessages(
+  entries: TapeEntryRecord[],
+  scopedToChat: boolean,
+): TurnMessage[] {
+  const out: TurnMessage[] = [];
+
+  for (const entry of entries) {
+    if (entry.kind !== "message") {
+      continue;
+    }
+
+    const msg = entry.message;
+
+    if (!scopedToChat) {
+      out.push(msg);
+    } else if (msg.role === "assistant" && msg.tool_calls?.length) {
+      if (msg.content?.trim()) {
+        out.push({ role: "assistant", content: msg.content });
+      }
+    } else if (msg.role !== "tool") {
+      out.push(msg);
+    }
+  }
+
+  return out;
+}
+
 export class ConversationsStore {
-  #database: BerryDatabase;
+  #db: BerryDatabase;
   #events: EventBus;
 
   constructor(database: BerryDatabase, events: EventBus) {
-    this.#database = database;
+    this.#db = database;
     this.#events = events;
   }
 
+  public async head(_chatKey = GLOBAL_KEY): Promise<ConversationHead> {
+    return this.#getOrCreateHead();
+  }
+
   public async open(): Promise<ConversationRecord> {
-    const now = Date.now();
-
-    await this.#database.writeTx((trx) => this.#ensureRow(trx, now));
-
     return this.buildView();
   }
 
   public async get(): Promise<ConversationRecord | null> {
-    const head = await this.#database.db
-      .selectFrom("conversations")
-      .selectAll()
-      .where("chat_key", "=", GLOBAL_CONVERSATION_KEY)
-      .executeTakeFirst();
+    const row = this.#readHead();
 
-    if (!head) {
-      return null;
-    }
-
-    return this.#assembleView(this.#database.db, head);
+    return row ? this.#assembleView(row) : null;
   }
 
   public async buildView(options?: {
     role?: AccessRole;
     chatKey?: string;
   }): Promise<ConversationRecord & { scopedToChat: boolean }> {
-    const now = Date.now();
-    const head = await this.#database.writeTx(async (trx) => {
-      await this.#ensureRow(trx, now);
-
-      return trx
-        .selectFrom("conversations")
-        .selectAll()
-        .where("chat_key", "=", GLOBAL_CONVERSATION_KEY)
-        .executeTakeFirstOrThrow();
-    });
-
-    return this.#assembleView(this.#database.db, head, options);
+    return this.#assembleView(this.#getOrCreateHead(), options);
   }
 
-  public async pushOutputResult(result: OutputResult): Promise<void> {
-    const now = Date.now();
+  // Disabled global cross-chat feed to prevent cross-actor leakage (DB column kept).
+  public async pushOutputResult(_result: OutputResult): Promise<void> {}
 
-    await this.#database.writeTx(async (trx) => {
-      await this.#ensureRow(trx, now);
-
-      const row = await trx
-        .selectFrom("conversations")
-        .select(["pending_results_json"])
-        .where("chat_key", "=", GLOBAL_CONVERSATION_KEY)
-        .executeTakeFirstOrThrow();
-
-      const pending = JSON.parse(row.pending_results_json) as OutputResult[];
-
-      pending.push(result);
-
-      await trx
-        .updateTable("conversations")
-        .set({
-          pending_results_json: JSON.stringify(pending.slice(-200)),
-          updated_at: now,
-        })
-        .where("chat_key", "=", GLOBAL_CONVERSATION_KEY)
-        .execute();
-    });
-  }
-
-  // One-shot drain at the start of an invocation (ADR-0002 / ADR-0014).
   public async drainPendingResults(): Promise<OutputResult[]> {
-    const now = Date.now();
-
-    return this.#database.writeTx(async (trx) => {
-      const row = await trx
-        .selectFrom("conversations")
-        .select(["pending_results_json"])
-        .where("chat_key", "=", GLOBAL_CONVERSATION_KEY)
-        .executeTakeFirst();
-
-      if (!row) {
-        return [];
-      }
-
-      const pending = JSON.parse(row.pending_results_json) as OutputResult[];
-
-      if (pending.length === 0) {
-        return [];
-      }
-
-      await trx
-        .updateTable("conversations")
-        .set({ pending_results_json: "[]", updated_at: now })
-        .where("chat_key", "=", GLOBAL_CONVERSATION_KEY)
-        .execute();
-
-      return pending;
-    });
+    return [];
   }
 
   public async appendTurn(
     sessionId: string,
     turnMessages: TurnMessage[],
     meta?: { chatKey?: string; turnId?: string },
-  ): Promise<ConversationRecord | null> {
+  ): Promise<boolean> {
     if (turnMessages.length === 0) {
-      return this.get();
+      return Boolean(this.#hasSession(sessionId));
     }
 
     const now = Date.now();
     const chatKey = meta?.chatKey ?? "";
     const turnId = meta?.turnId ?? randomUUID();
-
-    const updated = await this.#database.writeTx(async (trx) => {
-      const head = await trx
-        .selectFrom("conversations")
-        .selectAll()
-        .where("chat_key", "=", GLOBAL_CONVERSATION_KEY)
-        .where("session_id", "=", sessionId)
-        .executeTakeFirst();
-
-      if (!head) {
-        return null;
+    const appended = this.#db.tx(() => {
+      if (!this.#hasSession(sessionId)) {
+        return false;
       }
 
       for (const msg of turnMessages) {
-        await trx
-          .insertInto("tape_entries")
-          .values({
-            tape_id: GLOBAL_CONVERSATION_KEY,
-            kind: "message",
-            turn_id: turnId,
-            chat_key: chatKey,
-            role: msg.role,
-            payload_json: JSON.stringify(msg),
-            sidecar_id: extractSidecarId(msg),
-            created_at: now,
-          })
-          .execute();
+        this.#db.run(
+          INSERT_TAPE_SQL,
+          GLOBAL_KEY,
+          "message",
+          turnId,
+          chatKey,
+          msg.role,
+          JSON.stringify(msg),
+          extractSidecarId(msg),
+          now,
+        );
       }
 
-      const saved = await trx
-        .updateTable("conversations")
-        .set({ updated_at: now })
-        .where("chat_key", "=", GLOBAL_CONVERSATION_KEY)
-        .where("session_id", "=", sessionId)
-        .returningAll()
-        .executeTakeFirstOrThrow();
+      this.#db.run(
+        "UPDATE conversations SET updated_at = ? WHERE chat_key = ? AND session_id = ?",
+        now,
+        GLOBAL_KEY,
+        sessionId,
+      );
 
-      return this.#assembleView(trx, saved);
+      return true;
     });
 
-    if (updated) {
-      this.#events.emit({
-        type: "conversation_update",
-        data: { sessionId: updated.sessionId },
-      });
+    if (appended) {
+      this.#events.emit({ type: "conversation_update", data: { sessionId } });
     }
 
-    return updated;
+    return appended;
   }
 
   public async appendCompactAnchor(
@@ -243,16 +191,8 @@ export class ConversationsStore {
     handoff: TapeHandoff,
   ): Promise<TapeEntryRecord | null> {
     const now = Date.now();
-
-    const anchor = await this.#database.writeTx(async (trx) => {
-      const head = await trx
-        .selectFrom("conversations")
-        .select(["session_id"])
-        .where("chat_key", "=", GLOBAL_CONVERSATION_KEY)
-        .where("session_id", "=", sessionId)
-        .executeTakeFirst();
-
-      if (!head) {
+    const anchor = this.#db.tx(() => {
+      if (!this.#hasSession(sessionId)) {
         return null;
       }
 
@@ -262,36 +202,31 @@ export class ConversationsStore {
         cutoffEntryId,
         handoff,
       };
-      const row = await trx
-        .insertInto("tape_entries")
-        .values({
-          tape_id: GLOBAL_CONVERSATION_KEY,
-          kind: "anchor",
-          turn_id: "",
-          chat_key: "",
-          role: "anchor",
-          payload_json: JSON.stringify(payload),
-          sidecar_id: null,
-          created_at: now,
-        })
-        .returningAll()
-        .executeTakeFirstOrThrow();
+      const row = this.#db.get(
+        `${INSERT_TAPE_SQL} RETURNING *`,
+        GLOBAL_KEY,
+        "anchor",
+        "",
+        "",
+        "anchor",
+        JSON.stringify(payload),
+        null,
+        now,
+      )!;
 
-      await trx
-        .updateTable("conversations")
-        .set({ summary: handoff.summary, updated_at: now })
-        .where("chat_key", "=", GLOBAL_CONVERSATION_KEY)
-        .where("session_id", "=", sessionId)
-        .execute();
+      this.#db.run(
+        "UPDATE conversations SET summary = ?, updated_at = ? WHERE chat_key = ? AND session_id = ?",
+        handoff.summary,
+        now,
+        GLOBAL_KEY,
+        sessionId,
+      );
 
       return decodeTapeEntry(row);
     });
 
     if (anchor) {
-      this.#events.emit({
-        type: "conversation_update",
-        data: { sessionId },
-      });
+      this.#events.emit({ type: "conversation_update", data: { sessionId } });
     }
 
     return anchor;
@@ -300,25 +235,21 @@ export class ConversationsStore {
   public async reset(afterMessageId = 0): Promise<ConversationRecord> {
     const now = Date.now();
     const nextSessionId = randomUUID();
-
-    const record = await this.#database.writeTx(async (trx) => {
-      const values = {
-        chat_key: GLOBAL_CONVERSATION_KEY,
-        session_id: nextSessionId,
-        summary: "",
-        messages_json: "[]",
-        pending_results_json: "[]",
-        after_message_id: afterMessageId,
-        updated_at: now,
-      };
-
-      const head = await trx
-        .insertInto("conversations")
-        .values(values)
-        .onConflict((oc) => oc.column("chat_key").doUpdateSet(values))
-        .returningAll()
-        .executeTakeFirstOrThrow();
-
+    const record = this.#db.tx(() => {
+      const head = mapRow<ConversationHead>(
+        this.#db.get(
+          `INSERT INTO conversations (chat_key, session_id, summary, messages_json, pending_results_json, after_message_id, updated_at)
+           VALUES (?, ?, '', '[]', '[]', ?, ?)
+           ON CONFLICT (chat_key) DO UPDATE SET
+             session_id = excluded.session_id, summary = '', messages_json = '[]',
+             pending_results_json = '[]', after_message_id = excluded.after_message_id, updated_at = excluded.updated_at
+           RETURNING chat_key, session_id, summary, after_message_id, updated_at`,
+          GLOBAL_KEY,
+          nextSessionId,
+          afterMessageId,
+          now,
+        )!,
+      );
       const payload: TapeAnchorPayload = {
         reason: "reset",
         sessionId: nextSessionId,
@@ -326,21 +257,19 @@ export class ConversationsStore {
         cutoffEntryId: 0,
       };
 
-      await trx
-        .insertInto("tape_entries")
-        .values({
-          tape_id: GLOBAL_CONVERSATION_KEY,
-          kind: "anchor",
-          turn_id: "",
-          chat_key: "",
-          role: "anchor",
-          payload_json: JSON.stringify(payload),
-          sidecar_id: null,
-          created_at: now,
-        })
-        .execute();
+      this.#db.run(
+        INSERT_TAPE_SQL,
+        GLOBAL_KEY,
+        "anchor",
+        "",
+        "",
+        "anchor",
+        JSON.stringify(payload),
+        null,
+        now,
+      );
 
-      return this.#assembleView(trx, head);
+      return this.#assembleView(head);
     });
 
     this.#events.emit({
@@ -358,7 +287,7 @@ export class ConversationsStore {
   ): Promise<void> {
     const now = Date.now();
     const tapeId = `sidecar:${sidecarId}`;
-    const userMsg: TurnMessage = {
+    const header: TurnMessage = {
       role: "user",
       content: JSON.stringify({
         kind: meta.kind,
@@ -367,21 +296,19 @@ export class ConversationsStore {
       }),
     };
 
-    await this.#database.writeTx(async (trx) => {
-      for (const msg of [userMsg, ...turnMessages]) {
-        await trx
-          .insertInto("tape_entries")
-          .values({
-            tape_id: tapeId,
-            kind: "message",
-            turn_id: sidecarId,
-            chat_key: meta.chatKey,
-            role: msg.role,
-            payload_json: JSON.stringify(msg),
-            sidecar_id: null,
-            created_at: now,
-          })
-          .execute();
+    this.#db.tx(() => {
+      for (const msg of [header, ...turnMessages]) {
+        this.#db.run(
+          INSERT_TAPE_SQL,
+          tapeId,
+          "message",
+          sidecarId,
+          meta.chatKey,
+          msg.role,
+          JSON.stringify(msg),
+          null,
+          now,
+        );
       }
     });
   }
@@ -392,127 +319,125 @@ export class ConversationsStore {
     beforeId?: number;
     afterId?: number;
   }): Promise<TapeEntryRecord[]> {
-    const tapeId = options?.tapeId?.trim() || GLOBAL_CONVERSATION_KEY;
-    const limit = Math.min(500, Math.max(1, options?.limit ?? 200));
-
-    let query = this.#database.db
-      .selectFrom("tape_entries")
-      .selectAll()
-      .where("tape_id", "=", tapeId);
+    const w = new SqlWhere().eq(
+      "tape_id",
+      options?.tapeId?.trim() || GLOBAL_KEY,
+    );
 
     if (options?.beforeId !== undefined) {
-      query = query.where("id", "<", options.beforeId);
+      w.add("id < ?", options.beforeId);
     }
 
     if (options?.afterId !== undefined) {
-      query = query.where("id", ">", options.afterId);
+      w.add("id > ?", options.afterId);
     }
 
-    const rows = await query.orderBy("id", "desc").limit(limit).execute();
-
-    return rows.reverse().map(decodeTapeEntry);
+    return this.#db
+      .all(
+        `SELECT * FROM tape_entries ${w.sql()} ORDER BY id DESC LIMIT ?`,
+        ...w.params,
+        Math.min(500, Math.max(1, options?.limit ?? 200)),
+      )
+      .reverse()
+      .map(decodeTapeEntry);
   }
 
   public async getEntriesByIds(
     ids: number[],
-    tapeId = GLOBAL_CONVERSATION_KEY,
+    tapeId = GLOBAL_KEY,
   ): Promise<TapeEntryRecord[]> {
-    const cleanIds = [
-      ...new Set(ids.filter((id) => Number.isInteger(id) && id > 0)),
-    ];
+    const clean = uniquePositiveInts(ids);
 
-    if (cleanIds.length === 0) {
+    if (clean.length === 0) {
       return [];
     }
 
-    const rows = await this.#database.db
-      .selectFrom("tape_entries")
-      .selectAll()
-      .where("tape_id", "=", tapeId)
-      .where("id", "in", cleanIds)
-      .orderBy("id", "asc")
-      .execute();
-
-    return rows.map(decodeTapeEntry);
+    return this.#db
+      .all(
+        `SELECT * FROM tape_entries WHERE tape_id = ? AND id IN (${placeholders(clean.length)}) ORDER BY id ASC`,
+        tapeId,
+        ...clean,
+      )
+      .map(decodeTapeEntry);
   }
 
-  async #assembleView(
-    db: BerryDb,
-    head: Selectable<BerryTables["conversations"]>,
-    options?: { role?: AccessRole; chatKey?: string },
-  ): Promise<ConversationRecord & { scopedToChat: boolean }> {
-    const latestAnchorRow = await db
-      .selectFrom("tape_entries")
-      .selectAll()
-      .where("tape_id", "=", GLOBAL_CONVERSATION_KEY)
-      .where("kind", "=", "anchor")
-      .orderBy("id", "desc")
-      .limit(1)
-      .executeTakeFirst();
+  #hasSession(sessionId: string): boolean {
+    return Boolean(
+      this.#db.get(
+        "SELECT 1 FROM conversations WHERE chat_key = ? AND session_id = ?",
+        GLOBAL_KEY,
+        sessionId,
+      ),
+    );
+  }
 
-    const latestAnchor = latestAnchorRow
-      ? decodeTapeEntry(latestAnchorRow)
-      : null;
+  #readHead(): ConversationHead | null {
+    const row = this.#db.get(
+      "SELECT chat_key, session_id, summary, after_message_id, updated_at FROM conversations WHERE chat_key = ?",
+      GLOBAL_KEY,
+    );
+
+    return row ? mapRow<ConversationHead>(row) : null;
+  }
+
+  #getOrCreateHead(): ConversationHead {
+    const existing = this.#readHead();
+
+    if (existing) {
+      return existing;
+    }
+
+    this.#db.run(
+      "INSERT OR IGNORE INTO conversations (chat_key, session_id, summary, messages_json, pending_results_json, after_message_id, updated_at) VALUES (?, ?, '', '[]', '[]', 0, ?)",
+      GLOBAL_KEY,
+      randomUUID(),
+      Date.now(),
+    );
+
+    return this.#readHead()!;
+  }
+
+  #assembleView(
+    head: ConversationHead,
+    options?: { role?: AccessRole; chatKey?: string },
+  ): ConversationRecord & { scopedToChat: boolean } {
+    const anchorRow = this.#db.get(
+      "SELECT * FROM tape_entries WHERE tape_id = ? AND kind = 'anchor' ORDER BY id DESC LIMIT 1",
+      GLOBAL_KEY,
+    );
+    const latestAnchor = anchorRow ? decodeTapeEntry(anchorRow) : null;
     const anchorPayload =
       latestAnchor?.kind === "anchor" ? latestAnchor.anchor : null;
     const startAfterId =
       anchorPayload?.reason === "compact"
         ? anchorPayload.cutoffEntryId
         : (latestAnchor?.id ?? 0);
-
     const scopedToChat = Boolean(
       options?.role && options.role !== "admin" && options.chatKey,
     );
-
-    let msgQuery = db
-      .selectFrom("tape_entries")
-      .selectAll()
-      .where("tape_id", "=", GLOBAL_CONVERSATION_KEY)
-      .where("kind", "=", "message")
-      .where("id", ">", startAfterId);
+    const w = new SqlWhere()
+      .eq("tape_id", GLOBAL_KEY)
+      .add("kind = 'message'")
+      .add("id > ?", startAfterId);
 
     if (scopedToChat && options?.chatKey) {
-      msgQuery = msgQuery.where("chat_key", "=", options.chatKey);
+      w.eq("chat_key", options.chatKey);
     }
 
-    const msgRows = await msgQuery.orderBy("id", "asc").execute();
-    const entries = msgRows.map(decodeTapeEntry);
-    const messages = entries
-      .filter(
-        (entry): entry is Extract<TapeEntryRecord, { kind: "message" }> =>
-          entry.kind === "message",
-      )
-      .map((entry) => entry.message);
+    const entries = this.#db
+      .all(`SELECT * FROM tape_entries ${w.sql()} ORDER BY id ASC`, ...w.params)
+      .map(decodeTapeEntry);
     const handoff = scopedToChat ? null : (anchorPayload?.handoff ?? null);
 
     return {
-      chatKey: head.chat_key,
-      sessionId: head.session_id,
+      ...head,
       summary: handoff?.summary ?? "",
       handoff,
       anchorEntryId: latestAnchor?.id ?? null,
-      messages,
+      messages: projectMessages(entries, scopedToChat),
       entries,
-      pendingResults: JSON.parse(head.pending_results_json) as OutputResult[],
-      afterMessageId: head.after_message_id,
-      updatedAt: head.updated_at,
+      pendingResults: [],
       scopedToChat,
     };
-  }
-
-  async #ensureRow(trx: BerryDb, now: number): Promise<void> {
-    await trx
-      .insertInto("conversations")
-      .values({
-        chat_key: GLOBAL_CONVERSATION_KEY,
-        session_id: randomUUID(),
-        summary: "",
-        messages_json: "[]",
-        pending_results_json: "[]",
-        after_message_id: 0,
-        updated_at: now,
-      })
-      .onConflict((oc) => oc.column("chat_key").doNothing())
-      .execute();
   }
 }

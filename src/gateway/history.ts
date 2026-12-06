@@ -1,10 +1,12 @@
 import type { Store } from "../store/index.ts";
+import type { CaptureMessageInput } from "../store/messages.ts";
 import type { ChatKind } from "../types.ts";
 import { makeChatKey } from "../utils/chat-key.ts";
 import { Logger } from "../utils/logger.ts";
 import { errorMessage } from "../utils/time.ts";
-import type { GatewayDirectory, GatewayTransport } from "./directory.ts";
-import { parseOneBotSegments } from "./segments.ts";
+import type { MessageGatewayClient } from "./client.ts";
+import { defaultChatOptions } from "./client.ts";
+import { parseOneBotSegments, renderSegmentsText } from "./segments.ts";
 
 const BRIDGE_PAGE_COUNT = 500;
 const MAX_BRIDGE_PAGES = 60;
@@ -23,21 +25,6 @@ type ReanchorResult =
   | { status: "reached_start" }
   | { status: "limit_exceeded"; bridgedPages: number };
 
-const extractRawSentAtMs = (raw: Record<string, unknown>): number | null =>
-  typeof raw.time === "number" && raw.time > 0 ? raw.time * 1000 : null;
-
-function extractRawCursor(raw: Record<string, unknown>): string | null {
-  const value = raw.message_seq ?? raw.message_id;
-
-  if (value === undefined || value === null) {
-    return null;
-  }
-
-  const text = String(value).trim();
-
-  return text || null;
-}
-
 export interface SyncHistoryOptions {
   count?: number;
   maxPages?: number;
@@ -55,35 +42,39 @@ export interface SyncHistoryResult {
   reachedStart: boolean;
 }
 
+const rawSentAtMs = (raw: Record<string, unknown>): number | null =>
+  typeof raw.time === "number" && raw.time > 0 ? raw.time * 1000 : null;
+
+function rawCursor(raw: Record<string, unknown>): string | null {
+  const value = raw.message_seq ?? raw.message_id;
+
+  return value === undefined || value === null
+    ? null
+    : String(value).trim() || null;
+}
+
 export class GatewayHistorySync {
-  #transport: GatewayTransport;
-  #directory: GatewayDirectory;
+  #gateway: MessageGatewayClient;
   #store: Store;
   #logger = new Logger("gateway:history");
   #warmedChats = new Set<string>();
   #inFlightWarms = new Map<string, Promise<void>>();
 
-  constructor(
-    transport: GatewayTransport,
-    directory: GatewayDirectory,
-    store: Store,
-  ) {
-    this.#transport = transport;
-    this.#directory = directory;
+  constructor(gateway: MessageGatewayClient, store: Store) {
+    this.#gateway = gateway;
     this.#store = store;
   }
 
   public async getForwardMsg(forwardId: string): Promise<unknown[]> {
-    if (!this.#transport.configured) {
+    if (!this.#gateway.configured) {
       return [];
     }
 
-    const { body } = await this.#transport.callAction<
+    const { body } = await this.#gateway.callAction<
       { messages?: unknown[] } | unknown[]
     >("get_forward_msg", { id: forwardId, message_id: forwardId });
-    const data = body.data;
 
-    return Array.isArray(data) ? data : (data?.messages ?? []);
+    return Array.isArray(body.data) ? body.data : (body.data?.messages ?? []);
   }
 
   public async syncChatHistory(
@@ -92,8 +83,8 @@ export class GatewayHistorySync {
     options: SyncHistoryOptions = {},
   ): Promise<SyncHistoryResult> {
     if (
-      !this.#transport.configured ||
-      (kind === "group" && !this.#transport.isGroupAllowed(chatId))
+      !this.#gateway.configured ||
+      (kind === "group" && !this.#gateway.isGroupAllowed(chatId))
     ) {
       return {
         fetched: 0,
@@ -112,6 +103,7 @@ export class GatewayHistorySync {
 
     let cursorSeq: string | undefined;
     let anchor: HistoryAnchor | null = null;
+    let initialBridgeCursor: string | undefined;
 
     if (mode === "older") {
       const oldest = await this.#store.messages.oldestGatewayMessage(chatKey);
@@ -131,30 +123,18 @@ export class GatewayHistorySync {
     let oldestSentAt: number | null = null;
     let newestSentAt: number | null = null;
     let reachedStart = false;
+    let steppedBack = false;
 
-    function recordRange(pageOldest: number | null, pageNewest: number | null) {
-      if (
-        pageOldest !== null &&
-        (oldestSentAt === null || pageOldest < oldestSentAt)
-      ) {
-        oldestSentAt = pageOldest;
-      }
-
-      if (
-        pageNewest !== null &&
-        (newestSentAt === null || pageNewest > newestSentAt)
-      ) {
-        newestSentAt = pageNewest;
-      }
-    }
-
-    for (let page = 0; page < maxPages; page++) {
+    for (let page = 0; page < maxPages || steppedBack; page++) {
       const resolved = await this.#fetchPageWithReanchor(
         kind,
         chatId,
         count,
         cursorSeq,
-        { anchor: page === 0 ? anchor : null },
+        {
+          anchor: page === 0 || steppedBack ? anchor : null,
+          initialBridgeCursor: steppedBack ? initialBridgeCursor : undefined,
+        },
       );
 
       cursorSeq = resolved.cursorSeq;
@@ -165,17 +145,40 @@ export class GatewayHistorySync {
         break;
       }
 
-      const rawMessages = resolved.messages;
       const batch = await this.#ingestHistoricalMessages(
         kind,
         chatId,
-        rawMessages,
+        resolved.messages,
       );
 
-      fetched += rawMessages.length;
+      fetched += resolved.messages.length;
       imported += batch.imported;
       pages++;
-      recordRange(batch.oldestSentAt, batch.newestSentAt);
+      if (
+        batch.oldestSentAt !== null &&
+        (oldestSentAt === null || batch.oldestSentAt < oldestSentAt)
+      ) {
+        oldestSentAt = batch.oldestSentAt;
+      }
+
+      if (
+        batch.newestSentAt !== null &&
+        (newestSentAt === null || batch.newestSentAt > newestSentAt)
+      ) {
+        newestSentAt = batch.newestSentAt;
+      }
+
+      if (mode === "latest" && page === 0) {
+        this.#warmedChats.add(chatKey);
+      }
+
+      if (steppedBack) {
+        if (batch.imported === 0) {
+          reachedStart = true;
+        }
+
+        break;
+      }
 
       if (
         options.targetStartTimeMs !== undefined &&
@@ -193,50 +196,22 @@ export class GatewayHistorySync {
         maxPages === 1
       ) {
         const oldest = await this.#store.messages.oldestGatewayMessage(chatKey);
-        const stepCursor = oldest?.onebotMessageId;
 
-        if (oldest && stepCursor && stepCursor !== cursorSeq) {
-          const initialBridgeCursor =
+        if (oldest && oldest.onebotMessageId !== cursorSeq) {
+          anchor = {
+            onebotMessageId: oldest.onebotMessageId,
+            sentAt: oldest.sentAt,
+          };
+          initialBridgeCursor =
             batch.oldestCursor &&
             batch.oldestSentAt !== null &&
             batch.oldestSentAt > oldest.sentAt
               ? batch.oldestCursor
               : undefined;
-          const olderResolved = await this.#fetchPageWithReanchor(
-            kind,
-            chatId,
-            count,
-            stepCursor,
-            {
-              anchor: {
-                onebotMessageId: oldest.onebotMessageId,
-                sentAt: oldest.sentAt,
-              },
-              initialBridgeCursor,
-            },
-          );
+          cursorSeq = oldest.onebotMessageId;
+          steppedBack = true;
 
-          if (
-            olderResolved.reachedStart ||
-            olderResolved.messages.length === 0
-          ) {
-            reachedStart = true;
-          } else {
-            const olderBatch = await this.#ingestHistoricalMessages(
-              kind,
-              chatId,
-              olderResolved.messages,
-            );
-
-            fetched += olderResolved.messages.length;
-            imported += olderBatch.imported;
-            pages++;
-            recordRange(olderBatch.oldestSentAt, olderBatch.newestSentAt);
-
-            if (olderBatch.imported === 0) {
-              reachedStart = true;
-            }
-          }
+          continue;
         }
 
         break;
@@ -273,8 +248,8 @@ export class GatewayHistorySync {
     count = 100,
   ): Promise<void> {
     if (
-      !this.#transport.configured ||
-      (kind === "group" && !this.#transport.isGroupAllowed(chatId))
+      !this.#gateway.configured ||
+      (kind === "group" && !this.#gateway.isGroupAllowed(chatId))
     ) {
       return;
     }
@@ -320,10 +295,7 @@ export class GatewayHistorySync {
     chatId: string,
     count: number,
     cursorSeq: string | undefined,
-    options: {
-      anchor: HistoryAnchor | null;
-      initialBridgeCursor?: string;
-    },
+    options: { anchor: HistoryAnchor | null; initialBridgeCursor?: string },
   ): Promise<{
     messages: Record<string, unknown>[];
     cursorSeq: string | undefined;
@@ -426,7 +398,7 @@ export class GatewayHistorySync {
       );
 
       if (exactMatch) {
-        const cursor = extractRawCursor(exactMatch);
+        const cursor = rawCursor(exactMatch);
 
         if (cursor) {
           return { status: "anchored", cursor };
@@ -435,12 +407,12 @@ export class GatewayHistorySync {
 
       let pageOldestSentAt: number | null = null;
       let pageOldestCursor: string | null = null;
-      let oldestAtOrAfterAnchorSentAt: number | null = null;
-      let oldestAtOrAfterAnchorCursor: string | null = null;
+      let oldestAtOrAfterSentAt: number | null = null;
+      let oldestAtOrAfterCursor: string | null = null;
 
       for (const raw of page.messages) {
-        const sentAt = extractRawSentAtMs(raw);
-        const cursor = extractRawCursor(raw);
+        const sentAt = rawSentAtMs(raw);
+        const cursor = rawCursor(raw);
 
         if (!cursor) {
           continue;
@@ -459,20 +431,18 @@ export class GatewayHistorySync {
         if (
           sentAt !== null &&
           sentAt >= anchor.sentAt &&
-          (oldestAtOrAfterAnchorSentAt === null ||
-            sentAt < oldestAtOrAfterAnchorSentAt)
+          (oldestAtOrAfterSentAt === null || sentAt < oldestAtOrAfterSentAt)
         ) {
-          oldestAtOrAfterAnchorSentAt = sentAt;
-          oldestAtOrAfterAnchorCursor = cursor;
+          oldestAtOrAfterSentAt = sentAt;
+          oldestAtOrAfterCursor = cursor;
         }
       }
 
       if (pageOldestSentAt !== null && pageOldestSentAt <= anchor.sentAt) {
-        if (oldestAtOrAfterAnchorCursor) {
-          return { status: "anchored", cursor: oldestAtOrAfterAnchorCursor };
-        }
-
-        return { status: "anchored", cursor: bridgeCursor };
+        return {
+          status: "anchored",
+          cursor: oldestAtOrAfterCursor ?? bridgeCursor,
+        };
       }
 
       if (!pageOldestCursor || pageOldestCursor === bridgeCursor) {
@@ -499,7 +469,7 @@ export class GatewayHistorySync {
       count: Math.min(500, Math.max(1, count)),
     };
 
-    if (cursorSeq !== undefined && cursorSeq !== "") {
+    if (cursorSeq) {
       const numericSeq = Number(cursorSeq);
 
       params.message_seq = Number.isFinite(numericSeq) ? numericSeq : cursorSeq;
@@ -511,7 +481,7 @@ export class GatewayHistorySync {
       params.parse_mult_msg = false;
     }
 
-    const { body } = await this.#transport.callAction<
+    const { body } = await this.#gateway.callAction<
       { messages?: Record<string, unknown>[] } | Record<string, unknown>[]
     >(action, params);
 
@@ -519,19 +489,21 @@ export class GatewayHistorySync {
       body.status === "failed" ||
       (typeof body.retcode === "number" && body.retcode !== 0)
     ) {
-      const reason =
-        body.message?.trim() ||
-        body.wording?.trim() ||
-        `retcode ${body.retcode ?? "unknown"}`;
-
-      return { ok: false, reason };
+      return {
+        ok: false,
+        reason:
+          body.message?.trim() ||
+          body.wording?.trim() ||
+          `retcode ${body.retcode ?? "unknown"}`,
+      };
     }
 
-    const messages = Array.isArray(body.data)
-      ? body.data
-      : (body.data?.messages ?? []);
-
-    return { ok: true, messages };
+    return {
+      ok: true,
+      messages: Array.isArray(body.data)
+        ? body.data
+        : (body.data?.messages ?? []),
+    };
   }
 
   async #ingestHistoricalMessages(
@@ -544,90 +516,107 @@ export class GatewayHistorySync {
     newestSentAt: number | null;
     oldestCursor: string | null;
   }> {
-    const settings = this.#transport.getSettings();
+    const settings = this.#gateway.getSettings();
+    const botName = settings?.bot.names[0];
     const sorted = [...rawMessages].sort(
       (a, b) => Number(a.time ?? 0) - Number(b.time ?? 0),
     );
 
-    await this.#directory.ensureChatWithTitle(kind, chatId, {
-      enabled:
-        kind === "group"
-          ? (settings?.policy.groupDefaultMode ?? "mention_only") !== "off"
-          : (settings?.policy.privateDefaultEnabled ?? true),
-      triggerMode:
-        kind === "group"
-          ? (settings?.policy.groupDefaultMode ?? "mention_only")
-          : "smart_observe",
-    });
+    const parsedItems = sorted
+      .map((raw) => {
+        const userId = String(raw.user_id ?? "");
+        const onebotMessageId = String(raw.message_id ?? "");
 
-    let imported = 0;
+        if (!userId || !onebotMessageId) {
+          return null;
+        }
+
+        const botQQ = settings?.bot.botQQ || String(raw.self_id ?? "");
+        const parsed = parseOneBotSegments(
+          raw.message ?? raw.raw_message ?? "",
+          botQQ,
+          botName,
+        );
+        const sender = raw.sender as
+          { nickname?: string; card?: string } | undefined;
+
+        return {
+          raw,
+          userId,
+          onebotMessageId,
+          botQQ,
+          isBot: Boolean(botQQ && userId === botQQ),
+          sender,
+          parsed,
+          sentAt: rawSentAtMs(raw) ?? Date.now(),
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+
+    // Run chat title ensure + concurrent mention/sender enrichment for the whole page.
+    const [, prepared] = await Promise.all([
+      this.#gateway.ensureChatWithTitle(
+        kind,
+        chatId,
+        defaultChatOptions(kind, settings),
+      ),
+      Promise.all(
+        parsedItems.map(async (item) => {
+          const [mentionEnriched, senderName] = await Promise.all([
+            this.#gateway.enrichMentionNames(
+              kind,
+              chatId,
+              item.parsed.segments,
+              item.botQQ,
+            ),
+            this.#gateway.resolveSenderName({
+              userId: item.userId,
+              isBot: item.isBot,
+              card: item.sender?.card,
+              nickname: item.sender?.nickname,
+            }),
+          ]);
+          const text = mentionEnriched
+            ? renderSegmentsText(item.parsed.segments, item.botQQ, botName)
+            : item.parsed.text;
+
+          return {
+            raw: item.raw,
+            sentAt: item.sentAt,
+            input: {
+              kind,
+              chatId,
+              onebotMessageId: item.onebotMessageId,
+              userId: item.userId,
+              senderName,
+              text,
+              segments: item.parsed.segments,
+              replyToMessageId: item.parsed.replyToMessageId,
+              isBot: item.isBot,
+              mentionedBot: item.parsed.mentionedBot,
+              sentAt: item.sentAt,
+            } satisfies CaptureMessageInput,
+          };
+        }),
+      ),
+    ]);
+
+    const { imported } = await this.#store.messages.captureBatch(
+      prepared.map((p) => p.input),
+    );
+
     let oldestSentAt: number | null = null;
     let newestSentAt: number | null = null;
     let oldestCursor: string | null = null;
 
-    for (const raw of sorted) {
-      const userId = String(raw.user_id ?? "");
-      const onebotMessageId = String(raw.message_id ?? "");
-
-      if (!userId || !onebotMessageId) {
-        continue;
+    for (const item of prepared) {
+      if (oldestSentAt === null || item.sentAt < oldestSentAt) {
+        oldestSentAt = item.sentAt;
+        oldestCursor = String(item.raw.message_seq ?? item.raw.message_id);
       }
 
-      const botQQ = settings?.bot.botQQ || String(raw.self_id ?? "");
-      const parsed = parseOneBotSegments(
-        raw.message ?? raw.raw_message ?? "",
-        botQQ,
-        settings?.bot.names[0],
-      );
-      const mentionEnriched = await this.#directory.enrichMentionNames(
-        kind,
-        chatId,
-        parsed.segments,
-        botQQ,
-      );
-      const messageText = mentionEnriched
-        ? parseOneBotSegments(parsed.segments, botQQ, settings?.bot.names[0])
-            .text
-        : parsed.text;
-      const sender = raw.sender as
-        { nickname?: string; card?: string } | undefined;
-      const isBot = Boolean(botQQ && userId === botQQ);
-      const senderName = await this.#directory.resolveSenderName({
-        userId,
-        isBot,
-        card: sender?.card,
-        nickname: sender?.nickname,
-      });
-      const sentAt =
-        typeof raw.time === "number" && raw.time > 0
-          ? raw.time * 1000
-          : Date.now();
-
-      const { created } = await this.#store.messages.capture({
-        kind,
-        chatId,
-        onebotMessageId,
-        userId,
-        senderName,
-        text: messageText,
-        segments: parsed.segments,
-        replyToMessageId: parsed.replyToMessageId,
-        isBot,
-        mentionedBot: parsed.mentionedBot,
-        sentAt,
-      });
-
-      if (created) {
-        imported++;
-      }
-
-      if (oldestSentAt === null || sentAt < oldestSentAt) {
-        oldestSentAt = sentAt;
-        oldestCursor = String(raw.message_seq ?? raw.message_id);
-      }
-
-      if (newestSentAt === null || sentAt > newestSentAt) {
-        newestSentAt = sentAt;
+      if (newestSentAt === null || item.sentAt > newestSentAt) {
+        newestSentAt = item.sentAt;
       }
     }
 

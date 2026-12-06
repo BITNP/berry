@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Plus, RefreshCw, Trash2 } from "@lucide/vue";
+import { Plus, RefreshCw } from "@lucide/vue";
 import type { DataTableColumns } from "naive-ui";
 import {
   NButton,
@@ -10,7 +10,6 @@ import {
   NFormItem,
   NInput,
   NModal,
-  NPopconfirm,
   NSelect,
   NSpace,
   NTag,
@@ -18,12 +17,17 @@ import {
   useMessage,
 } from "naive-ui";
 import { computed, h, onMounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
 
 import { apiFetch } from "../api/client.ts";
 import { useChatOptions } from "../composables/useChatOptions.ts";
 import { useLiveRefresh } from "../composables/useEventStream.ts";
+import { useQuerySync } from "../composables/useUrlQuery.ts";
 import { formatTime } from "../utils/format.ts";
+import {
+  renderDeleteButton,
+  renderEditButton,
+  renderRowActions,
+} from "../utils/table.ts";
 
 type MemoryScope = "global" | "chat" | "user";
 
@@ -34,7 +38,6 @@ interface MemoryRow {
   key: string;
   summary: string;
   content: string;
-  sourceMessageId: number | null;
   expiresAt: number | null;
   updatedAt: number;
 }
@@ -48,13 +51,18 @@ const SCOPE_META: Record<
   user: { label: "成员", tagType: "default" },
 };
 
-const route = useRoute();
-const router = useRouter();
-const message = useMessage();
-const { chats, users, chatOptions, userOptions } = useChatOptions();
+const SCOPE_OPTIONS = [
+  { label: "全局记忆", value: "global" },
+  { label: "群聊记忆", value: "chat" },
+  { label: "成员记忆", value: "user" },
+];
 
 const parseScope = (raw: unknown): MemoryScope | null =>
   raw === "global" || raw === "chat" || raw === "user" ? raw : null;
+
+const { route, replaceQuery } = useQuerySync();
+const message = useMessage();
+const { chatOptions, userOptions, chatTitle, userName } = useChatOptions();
 
 const loading = ref(false);
 const saving = ref(false);
@@ -68,49 +76,6 @@ const filterOwnerId = ref<string | null>(
 const filterSearch = ref(
   typeof route.query.q === "string" ? route.query.q : "",
 );
-
-const chatTitleByKey = computed(
-  () => new Map(chats.value.map((c) => [c.chatKey, c.title])),
-);
-const userNameById = computed(
-  () => new Map(users.value.map((u) => [u.userId, u.name])),
-);
-
-function formatOwner(scope: MemoryScope, ownerId: string): string {
-  if (scope === "global" || ownerId === "global") {
-    return "全局";
-  }
-
-  if (scope === "chat") {
-    const title = chatTitleByKey.value.get(ownerId);
-
-    return title ? `${title} (${ownerId})` : ownerId;
-  }
-
-  const name = userNameById.value.get(ownerId);
-
-  return name && name !== ownerId ? `${name} (${ownerId})` : ownerId;
-}
-
-const ownerFilterOptions = computed(() => {
-  if (filterScope.value === "global") {
-    return [{ label: "全局 (global)", value: "global" }];
-  }
-
-  if (filterScope.value === "chat") {
-    return chatOptions.value;
-  }
-
-  if (filterScope.value === "user") {
-    return userOptions.value;
-  }
-
-  return [
-    { label: "全局 (global)", value: "global" },
-    ...chatOptions.value,
-    ...userOptions.value,
-  ];
-});
 
 const modalOpen = ref(false);
 const isEdit = ref(false);
@@ -130,6 +95,42 @@ const form = ref<{
   expiresAt: null,
 });
 
+function formatOwner(scope: MemoryScope, ownerId: string): string {
+  if (scope === "global" || ownerId === "global") {
+    return "全局";
+  }
+
+  if (scope === "chat") {
+    const title = chatTitle(ownerId);
+
+    return title === ownerId ? ownerId : `${title} (${ownerId})`;
+  }
+
+  const name = userName(ownerId);
+
+  return name && name !== ownerId ? `${name} (${ownerId})` : ownerId;
+}
+
+const ownerFilterOptions = computed(() => {
+  if (filterScope.value === "global") {
+    return [{ label: "全局", value: "global" }];
+  }
+
+  if (filterScope.value === "chat") {
+    return chatOptions.value;
+  }
+
+  if (filterScope.value === "user") {
+    return userOptions.value;
+  }
+
+  return [
+    { label: "全局", value: "global" },
+    ...chatOptions.value,
+    ...userOptions.value,
+  ];
+});
+
 const visibleItems = computed(() => {
   const kw = filterSearch.value.trim().toLowerCase();
 
@@ -138,12 +139,12 @@ const visibleItems = computed(() => {
   }
 
   return items.value.filter(
-    (row) =>
-      row.key.toLowerCase().includes(kw) ||
-      row.summary.toLowerCase().includes(kw) ||
-      row.content.toLowerCase().includes(kw) ||
-      row.ownerId.toLowerCase().includes(kw) ||
-      formatOwner(row.scope, row.ownerId).toLowerCase().includes(kw),
+    (r) =>
+      r.key.toLowerCase().includes(kw) ||
+      r.summary.toLowerCase().includes(kw) ||
+      r.content.toLowerCase().includes(kw) ||
+      r.ownerId.toLowerCase().includes(kw) ||
+      formatOwner(r.scope, r.ownerId).toLowerCase().includes(kw),
   );
 });
 
@@ -161,11 +162,11 @@ async function loadMemories() {
       qs.set("ownerId", filterOwnerId.value.trim());
     }
 
-    const res = await apiFetch<{ items: MemoryRow[] }>(
-      `/api/admin/memories?${qs.toString()}`,
-    );
-
-    items.value = res.items;
+    items.value = (
+      await apiFetch<{ items: MemoryRow[] }>(
+        `/api/admin/memories?${qs.toString()}`,
+      )
+    ).items;
   } catch (err) {
     message.error(err instanceof Error ? err.message : "加载记忆列表失败");
   } finally {
@@ -205,14 +206,6 @@ function openEdit(row: MemoryRow) {
   modalOpen.value = true;
 }
 
-function handleScopeChange(scope: MemoryScope) {
-  form.value.scope = scope;
-
-  if (!isEdit.value) {
-    form.value.ownerId = scope === "global" ? "global" : null;
-  }
-}
-
 function normalizeOwnerId(scope: MemoryScope, raw: string | null): string {
   if (scope === "global") {
     return "global";
@@ -224,26 +217,18 @@ function normalizeOwnerId(scope: MemoryScope, raw: string | null): string {
     return "";
   }
 
-  if (scope === "chat") {
-    return /^\d+$/.test(trimmed) ? `group:${trimmed}` : trimmed;
-  }
-
-  return trimmed.startsWith("private:")
-    ? trimmed.slice("private:".length)
-    : trimmed;
+  return scope === "chat"
+    ? /^\d+$/.test(trimmed)
+      ? `group:${trimmed}`
+      : trimmed
+    : trimmed.replace(/^private:/, "");
 }
 
 async function handleSave() {
   const ownerId = normalizeOwnerId(form.value.scope, form.value.ownerId);
 
   if (!ownerId || !form.value.key.trim() || !form.value.summary.trim()) {
-    message.warning(
-      form.value.scope === "global"
-        ? "请填写键名和摘要"
-        : form.value.scope === "user"
-          ? "请选择或输入目标成员，并填写键名和摘要"
-          : "请选择或输入目标会话，并填写键名和摘要",
-    );
+    message.warning("请填写归属、键名和摘要");
 
     return;
   }
@@ -294,7 +279,7 @@ const columns: DataTableColumns<MemoryRow> = [
   {
     title: "范围",
     key: "scope",
-    width: 90,
+    width: 84,
     render: (row) =>
       h(
         NTag,
@@ -315,22 +300,12 @@ const columns: DataTableColumns<MemoryRow> = [
     width: 150,
     render: (row) => h("span", { class: "mono" }, row.key),
   },
-  {
-    title: "摘要",
-    key: "summary",
-    minWidth: 190,
-    ellipsis: { tooltip: true },
-  },
-  {
-    title: "详情",
-    key: "content",
-    minWidth: 220,
-    ellipsis: { tooltip: true },
-  },
+  { title: "摘要", key: "summary", minWidth: 190, ellipsis: { tooltip: true } },
+  { title: "详情", key: "content", minWidth: 220, ellipsis: { tooltip: true } },
   {
     title: "有效期",
     key: "expiresAt",
-    width: 148,
+    width: 144,
     render: (row) =>
       row.expiresAt
         ? h("span", { class: "tabular" }, formatTime(row.expiresAt))
@@ -339,7 +314,7 @@ const columns: DataTableColumns<MemoryRow> = [
   {
     title: "更新时间",
     key: "updatedAt",
-    width: 148,
+    width: 144,
     render: (row) => h("span", { class: "tabular" }, formatTime(row.updatedAt)),
   },
   {
@@ -347,70 +322,25 @@ const columns: DataTableColumns<MemoryRow> = [
     key: "actions",
     width: 112,
     render: (row) =>
-      h("div", { class: "table-actions" }, [
-        h(
-          NButton,
-          {
-            size: "tiny",
-            quaternary: true,
-            onClick: () => openEdit(row),
-          },
-          { default: () => "编辑" },
-        ),
-        h(
-          NPopconfirm,
-          {
-            onPositiveClick: () => {
-              void handleDelete(row);
-            },
-          },
-          {
-            trigger: () =>
-              h(
-                NButton,
-                {
-                  "size": "tiny",
-                  "quaternary": true,
-                  "type": "error",
-                  "aria-label": "删除",
-                  "title": "删除",
-                },
-                { icon: () => h(Trash2, { size: 13 }) },
-              ),
-            default: () => "确定删除这条记忆？",
-          },
-        ),
+      renderRowActions([
+        renderEditButton(() => openEdit(row)),
+        renderDeleteButton("确定删除这条记忆？", () => handleDelete(row)),
       ]),
   },
 ];
 
-function syncQuery() {
-  const nextQuery: Record<string, string> = {};
-
-  if (filterScope.value) {
-    nextQuery.scope = filterScope.value;
-  }
-
-  if (filterOwnerId.value) {
-    nextQuery.ownerId = filterOwnerId.value;
-  }
-
-  if (filterSearch.value.trim()) {
-    nextQuery.q = filterSearch.value.trim();
-  }
-
-  void router.replace({ query: nextQuery });
-}
+const syncUrl = () =>
+  replaceQuery({
+    scope: filterScope.value,
+    ownerId: filterOwnerId.value,
+    q: filterSearch.value,
+  });
 
 watch([filterScope, filterOwnerId], () => {
-  syncQuery();
+  syncUrl();
   void loadMemories();
 });
-
-watch(filterSearch, () => {
-  syncQuery();
-});
-
+watch(filterSearch, syncUrl);
 watch(
   () => route.query,
   (q) => {
@@ -458,29 +388,25 @@ onMounted(() => {
     <div class="filter-bar">
       <NSelect
         v-model:value="filterScope"
-        class="w-165"
+        class="w-sm"
         clearable
-        :options="[
-          { label: '全局记忆（global）', value: 'global' },
-          { label: '群聊记忆（chat）', value: 'chat' },
-          { label: '成员记忆（user）', value: 'user' },
-        ]"
+        :options="SCOPE_OPTIONS"
         placeholder="全部范围"
         size="small"
       />
       <NSelect
         v-model:value="filterOwnerId"
-        class="w-240"
+        class="w-lg"
         clearable
         filterable
         :options="ownerFilterOptions"
-        placeholder="选择或输入归属（支持群名/QQ）"
+        placeholder="选择或输入归属"
         size="small"
         tag
       />
       <NInput
         v-model:value="filterSearch"
-        class="w-190"
+        class="w-md"
         clearable
         placeholder="关键词筛选"
         size="small"
@@ -514,13 +440,14 @@ onMounted(() => {
         <NFormItem label="范围">
           <NSelect
             :disabled="isEdit"
-            :options="[
-              { label: '全局记忆（global）', value: 'global' },
-              { label: '群聊记忆（chat）', value: 'chat' },
-              { label: '成员记忆（user）', value: 'user' },
-            ]"
+            :options="SCOPE_OPTIONS"
             :value="form.scope"
-            @update:value="handleScopeChange"
+            @update:value="
+              (s: MemoryScope) => {
+                form.scope = s;
+                if (!isEdit) form.ownerId = s === 'global' ? 'global' : null;
+              }
+            "
           />
         </NFormItem>
         <NFormItem
@@ -528,21 +455,16 @@ onMounted(() => {
           :label="form.scope === 'user' ? '目标成员' : '目标会话'"
         >
           <NSelect
-            v-if="!isEdit && form.scope === 'chat'"
+            v-if="!isEdit"
             v-model:value="form.ownerId"
             clearable
             filterable
-            :options="chatOptions"
-            placeholder="搜索群名/私聊，或直接输入群号"
-            tag
-          />
-          <NSelect
-            v-else-if="!isEdit && form.scope === 'user'"
-            v-model:value="form.ownerId"
-            clearable
-            filterable
-            :options="userOptions"
-            placeholder="搜索昵称/QQ 号，或直接输入新 QQ 号"
+            :options="form.scope === 'chat' ? chatOptions : userOptions"
+            :placeholder="
+              form.scope === 'chat'
+                ? '选择会话或输入群号'
+                : '选择成员或输入 QQ 号'
+            "
             tag
           />
           <NInput
@@ -564,12 +486,11 @@ onMounted(() => {
         <NFormItem label="完整内容">
           <NInput v-model:value="form.content" :rows="4" type="textarea" />
         </NFormItem>
-        <NFormItem label="过期时间（留空则永久有效）">
+        <NFormItem label="过期时间（留空永久有效）">
           <NDatePicker
             v-model:value="form.expiresAt"
             class="w-full"
             clearable
-            placeholder="可选，到期后自动失效并清理"
             type="datetime"
           />
         </NFormItem>

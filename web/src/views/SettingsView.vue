@@ -7,7 +7,6 @@ import {
   NCollapseItem,
   NDescriptions,
   NDescriptionsItem,
-  NDynamicTags,
   NForm,
   NFormItem,
   NInput,
@@ -22,7 +21,6 @@ import {
   useMessage,
 } from "naive-ui";
 import { computed, onMounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
 
 import { apiFetch } from "../api/client.ts";
 import type {
@@ -32,118 +30,59 @@ import type {
 } from "../components/settings/McpSettingsPane.vue";
 import McpSettingsPane from "../components/settings/McpSettingsPane.vue";
 import type {
+  SettingFieldDef,
+  SettingToggleDef,
+} from "../components/settings/SettingsFields.vue";
+import SettingsFields from "../components/settings/SettingsFields.vue";
+import type {
   StoragePolicyForm,
   StorageSummary,
 } from "../components/settings/StorageMaintenancePane.vue";
 import StorageMaintenancePane from "../components/settings/StorageMaintenancePane.vue";
+import { refreshShellStatus } from "../composables/useShellStatus.ts";
+import { useQuerySync } from "../composables/useUrlQuery.ts";
+import { WEEKDAY_OPTIONS } from "../utils/format.ts";
 
 type ThinkingEffort = "none" | "low" | "medium" | "high";
 
 interface ThinkingTaskOption {
   key: string;
   label: string;
-  fallback?: ThinkingEffort;
-  supportsThinking?: boolean;
-  defaultMaxOutputTokens?: number;
-}
-
-interface WeeklySchedule {
-  kind: "weekly";
-  weekdays: string[];
-  time: string;
+  supportsThinking: boolean;
+  defaultThinking: ThinkingEffort;
+  defaultMaxOutputTokens: number;
 }
 
 interface RuntimeSettingsView {
-  bot: {
-    botQQ: string;
-    names: string[];
-    personaPrompt: string;
-    appearance: string;
-    timezone: string;
-    paused: boolean;
-    replyPaceMinMs: number;
-    replyPaceMaxMs: number;
-  };
-  mainModel: {
-    baseURL: string;
-    apiKey: string;
-    model: string;
-    contextTokens: number;
-    maxOutputTokens: number;
-    temperature: number;
-    timeoutMs: number;
-    thinkingEffort: ThinkingEffort;
+  bot: Record<string, unknown>;
+  mainModel: Record<string, unknown> & {
     taskThinkingEffort: Record<string, ThinkingEffort>;
     taskMaxOutputTokens: Record<string, number>;
   };
-  gateModel: {
-    baseURL: string;
-    apiKey: string;
-    model: string;
-    minConfidence: number;
-    failClosed: boolean;
-    batchWindowMs: number;
-    contextMessages: number;
-    timeoutMs: number;
-    cooldownWindowMinutes: number;
-    proactiveSoftLimit: number;
-    cooldownMinConfidence: number;
-  };
-  policy: {
-    privateDefaultEnabled: boolean;
-    privateAccessMode: "all" | "members_and_admins" | "admins_only";
-    groupDefaultMode: "off" | "mention_only" | "smart_observe";
-    adminBypassGate: boolean;
+  gateModel: Record<string, unknown>;
+  policy: Record<string, unknown> & {
     adminQQs: string[];
     allowedGroups: string[];
   };
-  guildAutomation: {
+  guildAutomation: Record<string, unknown> & {
     enabled: boolean;
-    pollSeconds: number;
-    dueReminderEnabled: boolean;
-    dueAdvanceHours: number;
-    assignmentsEnabled: boolean;
-    weeklyReportEnabled: boolean;
-    weeklySchedule: WeeklySchedule | null;
-    weeklyFolderId: string;
+    weeklySchedule: { kind: "weekly"; weekdays: string[]; time: string } | null;
   };
-  bunko: {
-    autoRecordFolderId: string;
-  };
-  groupDigest: {
+  bunko: Record<string, unknown>;
+  groupDigest: Record<string, unknown> & {
     enabled: boolean;
     groups: string[];
-    intervalMinutes: number;
-    minMessages: number;
-    prompt: string;
-    folderId: string;
   };
   mcpServers: McpServerFormRow[];
-  media: {
+  media: Record<string, unknown> & {
     autoAnalyzeImages: boolean;
-    visionBaseURL: string;
-    visionApiKey: string;
-    visionModel: string;
     autoTranscribeAudio: boolean;
-    audioBaseURL: string;
-    audioApiKey: string;
-    audioModel: string;
-    expandForwards: boolean;
   };
-  social: {
+  social: Record<string, unknown> & {
     styleDistillEnabled: boolean;
-    styleDistillIntervalHours: number;
-    styleDistillMinMessages: number;
     jargonLearnEnabled: boolean;
-    jargonIntervalHours: number;
-    jargonMinMessages: number;
-    jargonAutoApprove: boolean;
     impressionUpdateEnabled: boolean;
-    impressionIntervalHours: number;
-    impressionMinMessages: number;
     stickerCollectEnabled: boolean;
-    stickerAutoApprove: boolean;
-    stickerMaxCount: number;
   };
   storage: StoragePolicyForm;
 }
@@ -156,16 +95,8 @@ interface EnvSummaryView {
   guildPublicUrl: string;
   guildConfigured: boolean;
   guildStreamConnected: boolean;
-  bunkoApiUrl: string;
   bunkoPublicUrl: string;
   bunkoConfigured: boolean;
-}
-
-interface BunkoFolderOption {
-  id: string;
-  name: string;
-  path: string;
-  isPrivate: boolean;
 }
 
 const VALID_TABS = new Set([
@@ -180,8 +111,377 @@ const VALID_TABS = new Set([
   "storage",
 ]);
 
-const route = useRoute();
-const router = useRouter();
+const THINKING_OPTIONS: { label: string; value: ThinkingEffort }[] = [
+  { label: "关闭", value: "none" },
+  { label: "低", value: "low" },
+  { label: "中", value: "medium" },
+  { label: "高", value: "high" },
+];
+const THINKING_LABELS: Record<ThinkingEffort, string> = {
+  none: "关闭",
+  low: "低",
+  medium: "中",
+  high: "高",
+};
+
+const BOT_IDENTITY_FIELDS: SettingFieldDef[] = [
+  {
+    key: "botQQ",
+    label: "机器人 QQ 号",
+    kind: "text",
+    placeholder: "纯数字 QQ 号",
+  },
+  { key: "timezone", label: "时区", kind: "text" },
+  {
+    key: "replyPaceMinMs",
+    label: "多气泡最小间隔（毫秒，0 关闭）",
+    kind: "number",
+    min: 0,
+    max: 5000,
+    step: 100,
+  },
+  {
+    key: "replyPaceMaxMs",
+    label: "多气泡最大间隔（毫秒）",
+    kind: "number",
+    min: 0,
+    max: 8000,
+    step: 100,
+  },
+];
+const BOT_TOGGLES: SettingToggleDef[] = [
+  {
+    key: "paused",
+    label: "暂停被动应答",
+    desc: "暂停群聊及私聊自动回复，仍保留后台消息采集",
+  },
+];
+const BOT_PERSONA_FIELDS: SettingFieldDef[] = [
+  { key: "names", label: "触发别名", kind: "tags", fullWidth: true },
+  {
+    key: "personaPrompt",
+    label: "人设指令",
+    kind: "textarea",
+    rows: 6,
+    fullWidth: true,
+  },
+  {
+    key: "appearance",
+    label: "形象设定（同步注入主对话及识图）",
+    kind: "textarea",
+    rows: 3,
+    fullWidth: true,
+  },
+];
+
+const MAIN_MODEL_FIELDS: SettingFieldDef[] = [
+  { key: "baseURL", label: "API Base URL", kind: "text" },
+  { key: "apiKey", label: "API Key", kind: "password" },
+  { key: "model", label: "模型名", kind: "text" },
+  {
+    key: "thinkingEffort",
+    label: "默认思考强度",
+    kind: "select",
+    options: THINKING_OPTIONS,
+  },
+  {
+    key: "contextTokens",
+    label: "上下文窗口（Tokens）",
+    kind: "number",
+    min: 8192,
+    step: 4096,
+  },
+  {
+    key: "maxOutputTokens",
+    label: "单轮最大输出（Tokens）",
+    kind: "number",
+    min: 256,
+    step: 512,
+  },
+  {
+    key: "temperature",
+    label: "温度",
+    kind: "number",
+    min: 0,
+    max: 2,
+    step: 0.1,
+  },
+  {
+    key: "timeoutMs",
+    label: "超时时间（毫秒）",
+    kind: "number",
+    min: 1000,
+    step: 5000,
+  },
+];
+
+const GATE_MODEL_FIELDS: SettingFieldDef[] = [
+  { key: "baseURL", label: "API Base URL", kind: "text" },
+  { key: "apiKey", label: "API Key", kind: "password" },
+  { key: "model", label: "模型名", kind: "text" },
+  {
+    key: "minConfidence",
+    label: "最低放行置信度",
+    kind: "number",
+    min: 0,
+    max: 1,
+    step: 0.05,
+  },
+  {
+    key: "batchWindowMs",
+    label: "微批合并窗口（毫秒）",
+    kind: "number",
+    min: 100,
+    max: 10_000,
+    step: 100,
+  },
+  {
+    key: "contextMessages",
+    label: "上下文消息条数",
+    kind: "number",
+    min: 0,
+    max: 40,
+  },
+  {
+    key: "timeoutMs",
+    label: "超时时间（毫秒）",
+    kind: "number",
+    min: 1000,
+    step: 1000,
+  },
+  {
+    key: "cooldownWindowMinutes",
+    label: "主动插话冷却窗口（分钟）",
+    kind: "number",
+    min: 1,
+    max: 60,
+  },
+  {
+    key: "proactiveSoftLimit",
+    label: "主动插话软阈值（0 关闭）",
+    kind: "number",
+    min: 0,
+    max: 50,
+  },
+  {
+    key: "cooldownMinConfidence",
+    label: "冷却期最低置信度",
+    kind: "number",
+    min: 0,
+    max: 1,
+    step: 0.05,
+  },
+];
+const GATE_TOGGLES: SettingToggleDef[] = [
+  {
+    key: "failClosed",
+    label: "异常时 Fail-Closed",
+    desc: "分流报错时默认忽略而非放行",
+  },
+];
+
+const VISION_FIELDS: SettingFieldDef[] = [
+  {
+    key: "visionBaseURL",
+    label: "视觉模型 Base URL（留空沿用主模型）",
+    kind: "text",
+  },
+  {
+    key: "visionApiKey",
+    label: "视觉模型 API Key（留空沿用主模型）",
+    kind: "password",
+  },
+  {
+    key: "visionModel",
+    label: "视觉模型名称",
+    kind: "text",
+    placeholder: "留空沿用主模型",
+  },
+];
+const VISION_TOGGLES: SettingToggleDef[] = [
+  { key: "expandForwards", label: "自动展开合并转发消息" },
+];
+const AUDIO_FIELDS: SettingFieldDef[] = [
+  { key: "audioBaseURL", label: "语音转写 Base URL", kind: "text" },
+  { key: "audioApiKey", label: "语音转写 API Key", kind: "password" },
+  { key: "audioModel", label: "Whisper 模型名称", kind: "text" },
+];
+
+const POLICY_FIELDS: SettingFieldDef[] = [
+  {
+    key: "privateAccessMode",
+    label: "私聊响应范围",
+    kind: "select",
+    options: [
+      { label: "所有私聊", value: "all" },
+      { label: "仅管理员及网协在籍成员", value: "members_and_admins" },
+      { label: "仅管理员及管理层", value: "admins_only" },
+    ],
+  },
+  {
+    key: "groupDefaultMode",
+    label: "新群聊默认模式",
+    kind: "select",
+    options: [
+      { label: "仅提及", value: "mention_only" },
+      { label: "智能观察", value: "smart_observe" },
+      { label: "关闭", value: "off" },
+    ],
+  },
+];
+const POLICY_TOGGLES: SettingToggleDef[] = [
+  { key: "privateDefaultEnabled", label: "新私聊默认启用" },
+  {
+    key: "adminBypassGate",
+    label: "管理员直连跳过小模型",
+    desc: "管理员 @ / 引用 / 私聊消息直接进入主对话",
+  },
+];
+const POLICY_ALLOWLIST_FIELDS: SettingFieldDef[] = [
+  { key: "adminQQs", label: "管理员 QQ 列表", kind: "tags", fullWidth: true },
+  {
+    key: "allowedGroups",
+    label: "允许群聊白名单（留空不限制）",
+    kind: "tags",
+    fullWidth: true,
+  },
+];
+
+const BUNKO_FIELDS: SettingFieldDef[] = [
+  {
+    key: "autoRecordFolderId",
+    label: "自动记录默认目录",
+    kind: "bunkoFolder",
+    fullWidth: true,
+  },
+];
+const DIGEST_FIELDS: SettingFieldDef[] = [
+  { key: "intervalMinutes", label: "巡检间隔（分钟）", kind: "number", min: 5 },
+  { key: "minMessages", label: "最少新增消息数", kind: "number", min: 1 },
+  { key: "folderId", label: "目标目录", kind: "bunkoFolder" },
+  { key: "groups", label: "纳入摘要的群号列表", kind: "tags", fullWidth: true },
+  {
+    key: "prompt",
+    label: "摘要整理提示词",
+    kind: "textarea",
+    rows: 3,
+    fullWidth: true,
+  },
+];
+
+const GUILD_FIELDS: SettingFieldDef[] = [
+  { key: "pollSeconds", label: "巡检周期（秒）", kind: "number", min: 10 },
+  {
+    key: "dueAdvanceHours",
+    label: "临期提前小时数",
+    kind: "number",
+    min: 0.5,
+    step: 1,
+  },
+  { key: "weeklyFolderId", label: "周报归档目录", kind: "bunkoFolder" },
+];
+const GUILD_TOGGLES: SettingToggleDef[] = [
+  { key: "dueReminderEnabled", label: "临期提醒" },
+  { key: "assignmentsEnabled", label: "新指派私信提醒" },
+  { key: "weeklyReportEnabled", label: "每周公会周报" },
+];
+
+const SOCIAL_CARDS: {
+  title: string;
+  toggleKey: keyof RuntimeSettingsView["social"];
+  fields: SettingFieldDef[];
+  toggles?: SettingToggleDef[];
+}[] = [
+  {
+    title: "分群表达风格提炼",
+    toggleKey: "styleDistillEnabled",
+    fields: [
+      {
+        key: "styleDistillIntervalHours",
+        label: "提炼周期（小时）",
+        kind: "number",
+        min: 1,
+        max: 168,
+      },
+      {
+        key: "styleDistillMinMessages",
+        label: "最少新增消息数",
+        kind: "number",
+        min: 10,
+        max: 500,
+      },
+    ],
+  },
+  {
+    title: "群内黑话词典提炼",
+    toggleKey: "jargonLearnEnabled",
+    fields: [
+      {
+        key: "jargonIntervalHours",
+        label: "提炼周期（小时）",
+        kind: "number",
+        min: 1,
+        max: 168,
+      },
+      {
+        key: "jargonMinMessages",
+        label: "最少新增消息数",
+        kind: "number",
+        min: 10,
+        max: 500,
+      },
+    ],
+    toggles: [
+      {
+        key: "jargonAutoApprove",
+        label: "自动审核通过",
+        desc: "关闭后新提炼黑话进入待审核",
+      },
+    ],
+  },
+  {
+    title: "成员轻量印象卡",
+    toggleKey: "impressionUpdateEnabled",
+    fields: [
+      {
+        key: "impressionIntervalHours",
+        label: "更新周期（小时）",
+        kind: "number",
+        min: 1,
+        max: 168,
+      },
+      {
+        key: "impressionMinMessages",
+        label: "最少发言条数",
+        kind: "number",
+        min: 3,
+        max: 200,
+      },
+    ],
+  },
+  {
+    title: "表情包库自动收集",
+    toggleKey: "stickerCollectEnabled",
+    fields: [
+      {
+        key: "stickerMaxCount",
+        label: "自动收集上限（张）",
+        kind: "number",
+        min: 10,
+        max: 2000,
+      },
+    ],
+    toggles: [
+      {
+        key: "stickerAutoApprove",
+        label: "自动审核通过",
+        desc: "关闭后需人工审核上架",
+      },
+    ],
+  },
+];
+
+const { route, replaceQuery } = useQuerySync();
 const message = useMessage();
 
 const loading = ref(false);
@@ -194,9 +494,13 @@ const activeTab = ref(
 const settings = ref<RuntimeSettingsView | null>(null);
 const thinkingTasks = ref<ThinkingTaskOption[]>([]);
 const envSummary = ref<EnvSummaryView | null>(null);
-const bunkoFolders = ref<BunkoFolderOption[]>([]);
+const bunkoFolders = ref<{ id: string; path: string; isPrivate: boolean }[]>(
+  [],
+);
+const bunkoLoaded = ref(false);
 const mcpStatuses = ref<McpStatusRow[]>([]);
 const mcpTools = ref<McpToolRow[]>([]);
+const mcpLoaded = ref(false);
 const storage = ref<StorageSummary | null>(null);
 const triggeringGuild = ref<"due" | "assignments" | "weekly" | null>(null);
 
@@ -204,7 +508,7 @@ const customWeeklyEnabled = ref(false);
 const weeklyDays = ref<string[]>(["sun"]);
 const weeklyTime = ref("20:00");
 
-const bunkoFolderSelectOptions = computed(() => [
+const bunkoFolderOptions = computed(() => [
   { label: "工作区根目录（默认）", value: "" },
   ...bunkoFolders.value.map((f) => ({
     label: f.isPrivate ? `${f.path}（私密）` : f.path,
@@ -212,171 +516,104 @@ const bunkoFolderSelectOptions = computed(() => [
   })),
 ]);
 
-const weekdayOptions = [
-  { label: "周一", value: "mon" },
-  { label: "周二", value: "tue" },
-  { label: "周三", value: "wed" },
-  { label: "周四", value: "thu" },
-  { label: "周五", value: "fri" },
-  { label: "周六", value: "sat" },
-  { label: "周日", value: "sun" },
-];
-
-const THINKING_EFFORT_OPTIONS: { label: string; value: ThinkingEffort }[] = [
-  { label: "关闭 (none)", value: "none" },
-  { label: "低 (low)", value: "low" },
-  { label: "中 (medium)", value: "medium" },
-  { label: "高 (high)", value: "high" },
-];
-
-const THINKING_SHORT_LABEL: Record<ThinkingEffort, string> = {
-  none: "关闭",
-  low: "低",
-  medium: "中",
-  high: "高",
-};
-
 const taskOverrideCount = computed(
   () =>
     Object.keys(settings.value?.mainModel.taskThinkingEffort ?? {}).length +
     Object.keys(settings.value?.mainModel.taskMaxOutputTokens ?? {}).length,
 );
 
-const NONE_DEFAULT_THINKING_TASKS = new Set([
-  "compaction",
-  "impression_update",
-  "jargon_distill",
-  "memory_update",
-  "style_distill",
-]);
-
-function defaultThinkingForTask(task: ThinkingTaskOption): ThinkingEffort {
-  const base = settings.value?.mainModel.thinkingEffort ?? "none";
-  const overrides = settings.value?.mainModel.taskThinkingEffort ?? {};
-
-  if (task.key.startsWith("subagent:") && overrides.subagent) {
-    return overrides.subagent;
+async function loadStorage() {
+  try {
+    storage.value = await apiFetch<StorageSummary>("/api/admin/storage");
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "加载存储信息失败");
   }
-
-  if (task.fallback) {
-    return task.fallback;
-  }
-
-  if (NONE_DEFAULT_THINKING_TASKS.has(task.key)) {
-    return "none";
-  }
-
-  if (task.key === "subagent" || task.key.startsWith("subagent:")) {
-    return base === "none" ? "none" : "low";
-  }
-
-  return base;
 }
 
-function defaultMaxOutputForTask(task: ThinkingTaskOption): number {
-  const overrides = settings.value?.mainModel.taskMaxOutputTokens ?? {};
+async function loadMcp() {
+  try {
+    const res = await apiFetch<{
+      statuses: McpStatusRow[];
+      tools: McpToolRow[];
+    }>("/api/admin/mcp");
 
-  if (task.key.startsWith("subagent:") && overrides.subagent !== undefined) {
-    return overrides.subagent;
+    mcpStatuses.value = res.statuses;
+    mcpTools.value = res.tools;
+    mcpLoaded.value = true;
+  } catch {
+    // Non-critical.
   }
-
-  return (
-    task.defaultMaxOutputTokens ??
-    settings.value?.mainModel.maxOutputTokens ??
-    4096
-  );
 }
 
-function setTaskThinking(key: string, value: ThinkingEffort | null) {
-  if (!settings.value) {
+async function loadBunkoFolders() {
+  if (bunkoLoaded.value) {
     return;
   }
 
-  const next = { ...settings.value.mainModel.taskThinkingEffort };
+  bunkoLoaded.value = true;
 
-  if (value) {
-    next[key] = value;
-  } else {
-    delete next[key];
+  try {
+    bunkoFolders.value = (
+      await apiFetch<{
+        folders: { id: string; path: string; isPrivate: boolean }[];
+      }>("/api/admin/bunko/folders")
+    ).folders;
+  } catch {
+    // Non-critical.
   }
-
-  settings.value.mainModel.taskThinkingEffort = next;
 }
 
-function setTaskMaxOutputTokens(key: string, value: number | null) {
-  if (!settings.value) {
-    return;
+function loadTabExtras(tab: string) {
+  if (tab === "storage") {
+    void loadStorage();
+  } else if (tab === "mcp" && !mcpLoaded.value) {
+    void loadMcp();
+  } else if (tab === "digest" || tab === "guild") {
+    void loadBunkoFolders();
   }
-
-  const next = { ...settings.value.mainModel.taskMaxOutputTokens };
-
-  if (typeof value === "number" && Number.isFinite(value)) {
-    next[key] = Math.round(value);
-  } else {
-    delete next[key];
-  }
-
-  settings.value.mainModel.taskMaxOutputTokens = next;
-}
-
-function resetAllTaskOverrides() {
-  if (!settings.value) {
-    return;
-  }
-
-  settings.value.mainModel.taskThinkingEffort = {};
-  settings.value.mainModel.taskMaxOutputTokens = {};
 }
 
 async function loadSettings() {
   loading.value = true;
 
   try {
-    const [cfgRes, mcpRes, ovRes, bunkoRes] = await Promise.all([
-      apiFetch<{
-        settings: RuntimeSettingsView;
-        thinkingTasks: ThinkingTaskOption[];
-        envSummary: EnvSummaryView;
-      }>("/api/admin/settings"),
-      apiFetch<{ statuses: McpStatusRow[]; tools: McpToolRow[] }>(
-        "/api/admin/mcp",
-      ),
-      apiFetch<{ storage: StorageSummary }>("/api/admin/overview"),
-      apiFetch<{
-        configured: boolean;
-        folders: BunkoFolderOption[];
-        error?: string;
-      }>("/api/admin/bunko/folders").catch(() => ({
-        configured: false,
-        folders: [] as BunkoFolderOption[],
-        error: "",
-      })),
-    ]);
+    const res = await apiFetch<{
+      settings: RuntimeSettingsView;
+      thinkingTasks: ThinkingTaskOption[];
+      envSummary: EnvSummaryView;
+    }>("/api/admin/settings");
 
-    settings.value = cfgRes.settings;
-    thinkingTasks.value = cfgRes.thinkingTasks;
-    envSummary.value = cfgRes.envSummary;
-    bunkoFolders.value = bunkoRes.folders;
-    mcpStatuses.value = mcpRes.statuses;
-    mcpTools.value = mcpRes.tools;
-    storage.value = ovRes.storage;
+    settings.value = res.settings;
+    thinkingTasks.value = res.thinkingTasks;
+    envSummary.value = res.envSummary;
 
-    const ws = cfgRes.settings.guildAutomation.weeklySchedule;
+    const ws = res.settings.guildAutomation.weeklySchedule;
 
-    if (ws?.kind === "weekly") {
-      customWeeklyEnabled.value = true;
-      weeklyDays.value = [...ws.weekdays];
-      weeklyTime.value = ws.time;
-    } else {
-      customWeeklyEnabled.value = false;
-      weeklyDays.value = ["sun"];
-      weeklyTime.value = "20:00";
-    }
+    customWeeklyEnabled.value = ws?.kind === "weekly";
+    weeklyDays.value = ws?.kind === "weekly" ? [...ws.weekdays] : ["sun"];
+    weeklyTime.value = ws?.kind === "weekly" ? ws.time : "20:00";
+    loadTabExtras(activeTab.value);
   } catch (err) {
     message.error(err instanceof Error ? err.message : "加载设置失败");
   } finally {
     loading.value = false;
   }
+}
+
+function setTaskOverride<T>(
+  map: Record<string, T>,
+  key: string,
+  val: T | null,
+): Record<string, T> {
+  const next = { ...map };
+
+  if (val === null) {
+    delete next[key];
+  } else {
+    next[key] = val;
+  }
+
+  return next;
 }
 
 async function triggerGuildTask(task: "due" | "assignments" | "weekly") {
@@ -394,11 +631,11 @@ async function triggerGuildTask(task: "due" | "assignments" | "weekly") {
       { method: "POST" },
     );
 
-    if (res.alreadyActive) {
-      message.info(`「${labels[task]}」已在后台运行中（任务 #${res.jobId}）`);
-    } else {
-      message.success(`已入队「${labels[task]}」（任务 #${res.jobId}）`);
-    }
+    message[res.alreadyActive ? "info" : "success"](
+      res.alreadyActive
+        ? `「${labels[task]}」已在运行（任务 #${res.jobId}）`
+        : `已入队「${labels[task]}」（任务 #${res.jobId}）`,
+    );
   } catch (err) {
     message.error(err instanceof Error ? err.message : "触发公会任务失败");
   } finally {
@@ -406,52 +643,22 @@ async function triggerGuildTask(task: "due" | "assignments" | "weekly") {
   }
 }
 
-watch(activeTab, (tab) => {
-  const next = { ...route.query };
-
-  if (tab === "bot") {
-    delete next.tab;
-  } else {
-    next.tab = tab;
-  }
-
-  if (route.query.tab !== next.tab) {
-    void router.replace({ query: next });
-  }
-});
-
-watch(
-  () => route.query.tab,
-  (tab) => {
-    activeTab.value =
-      typeof tab === "string" && VALID_TABS.has(tab) ? tab : "bot";
-  },
-);
-
 async function handleSave() {
-  if (!settings.value) {
+  const s = settings.value;
+
+  if (!s) {
     return;
   }
 
-  for (const qq of settings.value.policy.adminQQs) {
-    if (!/^\d+$/.test(qq)) {
-      message.warning(`管理员 QQ「${qq}」必须为纯数字`);
+  for (const [label, list] of [
+    ["管理员 QQ", s.policy.adminQQs],
+    ["白名单群号", s.policy.allowedGroups],
+    ["摘要监听群号", s.groupDigest.groups],
+  ] as const) {
+    const bad = list.find((v) => !/^\d+$/.test(v));
 
-      return;
-    }
-  }
-
-  for (const gid of settings.value.policy.allowedGroups) {
-    if (!/^\d+$/.test(gid)) {
-      message.warning(`白名单群号「${gid}」必须为纯数字`);
-
-      return;
-    }
-  }
-
-  for (const gid of settings.value.groupDigest.groups) {
-    if (!/^\d+$/.test(gid)) {
-      message.warning(`摘要监听群号「${gid}」必须为纯数字`);
+    if (bad) {
+      message.warning(`${label}「${bad}」必须为纯数字`);
 
       return;
     }
@@ -466,27 +673,24 @@ async function handleSave() {
   saving.value = true;
 
   try {
-    const payload: RuntimeSettingsView = {
-      ...settings.value,
-      guildAutomation: {
-        ...settings.value.guildAutomation,
-        weeklySchedule: customWeeklyEnabled.value
-          ? {
-              kind: "weekly",
-              weekdays: [...weeklyDays.value],
-              time: weeklyTime.value.trim() || "20:00",
-            }
-          : null,
-      },
-    };
-
-    await apiFetch<{ settings: RuntimeSettingsView }>("/api/admin/settings", {
+    await apiFetch("/api/admin/settings", {
       method: "PUT",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...s,
+        guildAutomation: {
+          ...s.guildAutomation,
+          weeklySchedule: customWeeklyEnabled.value
+            ? {
+                kind: "weekly",
+                weekdays: [...weeklyDays.value],
+                time: weeklyTime.value.trim() || "20:00",
+              }
+            : null,
+        },
+      }),
     });
-
-    await loadSettings();
-    window.dispatchEvent(new CustomEvent("berry:status-changed"));
+    mcpLoaded.value = false;
+    await Promise.all([loadSettings(), refreshShellStatus()]);
     message.success("设置已保存并生效");
   } catch (err) {
     message.error(err instanceof Error ? err.message : "保存失败");
@@ -494,6 +698,19 @@ async function handleSave() {
     saving.value = false;
   }
 }
+
+watch(activeTab, (tab) => {
+  replaceQuery({ tab: tab === "bot" ? undefined : tab });
+  loadTabExtras(tab);
+});
+
+watch(
+  () => route.query.tab,
+  (tab) => {
+    activeTab.value =
+      typeof tab === "string" && VALID_TABS.has(tab) ? tab : "bot";
+  },
+);
 
 onMounted(() => {
   void loadSettings();
@@ -521,7 +738,7 @@ onMounted(() => {
           <template #icon>
             <Save :size="14" />
           </template>
-          保存全部设置
+          保存设置
         </NButton>
       </NSpace>
     </div>
@@ -533,72 +750,20 @@ onMounted(() => {
       type="line"
     >
       <NTabPane name="bot" tab="基本信息">
-        <NForm class="settings-stack" label-placement="top" size="small">
+        <NForm class="stack-md" label-placement="top" size="small">
           <NCard size="small" title="身份及应答节奏">
-            <div class="form-grid-2">
-              <NFormItem label="机器人 QQ 号">
-                <NInput
-                  v-model:value="settings.bot.botQQ"
-                  placeholder="纯数字 QQ 号"
-                />
-              </NFormItem>
-              <NFormItem label="时区">
-                <NInput v-model:value="settings.bot.timezone" />
-              </NFormItem>
-              <NFormItem label="多气泡最小间隔（毫秒，0 关闭）">
-                <NInputNumber
-                  v-model:value="settings.bot.replyPaceMinMs"
-                  class="w-full"
-                  :max="5000"
-                  :min="0"
-                  :step="100"
-                />
-              </NFormItem>
-              <NFormItem label="多气泡最大间隔（毫秒）">
-                <NInputNumber
-                  v-model:value="settings.bot.replyPaceMaxMs"
-                  class="w-full"
-                  :max="8000"
-                  :min="0"
-                  :step="100"
-                />
-              </NFormItem>
-            </div>
-            <div class="toggle-list">
-              <div class="toggle-row">
-                <div class="toggle-info">
-                  <span class="toggle-label">暂停被动应答</span>
-                  <span class="toggle-desc">
-                    暂停群聊及私聊自动回复，仍保留后台消息采集
-                  </span>
-                </div>
-                <NSwitch v-model:value="settings.bot.paused" />
-              </div>
-            </div>
+            <SettingsFields
+              v-model:model="settings.bot"
+              :fields="BOT_IDENTITY_FIELDS"
+              :toggles="BOT_TOGGLES"
+            />
           </NCard>
 
           <NCard size="small" title="人设及触发称呼">
-            <NFormItem label="触发别名（直呼其名或昵称识别）">
-              <NDynamicTags v-model:value="settings.bot.names" />
-            </NFormItem>
-            <NFormItem label="人设指令（Persona System Prompt）">
-              <NInput
-                v-model:value="settings.bot.personaPrompt"
-                :rows="6"
-                type="textarea"
-              />
-            </NFormItem>
-            <NFormItem
-              label="形象设定（同步注入主对话及识图模型）"
-              :show-feedback="false"
-            >
-              <NInput
-                v-model:value="settings.bot.appearance"
-                placeholder="例如：珊瑚橙粉色长双马尾、紫红色眼睛的日系二次元少女……"
-                :rows="3"
-                type="textarea"
-              />
-            </NFormItem>
+            <SettingsFields
+              v-model:model="settings.bot"
+              :fields="BOT_PERSONA_FIELDS"
+            />
           </NCard>
 
           <NCard v-if="envSummary" size="small">
@@ -615,7 +780,7 @@ onMounted(() => {
                       {{ envSummary.gatewayUrl || "未设置" }}
                     </span>
                   </NDescriptionsItem>
-                  <NDescriptionsItem label="网关账号标识">
+                  <NDescriptionsItem label="网关账号">
                     <span class="mono">
                       {{ envSummary.gatewayAccount || "默认" }}
                     </span>
@@ -638,156 +803,26 @@ onMounted(() => {
       </NTabPane>
 
       <NTabPane name="models" tab="模型参数">
-        <NForm class="settings-stack" label-placement="top" size="small">
-          <NCard size="small" title="主对话模型（工具调用、长文回答）">
-            <div class="form-grid-2">
-              <NFormItem label="API Base URL">
-                <NInput v-model:value="settings.mainModel.baseURL" />
-              </NFormItem>
-              <NFormItem label="API Key">
-                <NInput
-                  v-model:value="settings.mainModel.apiKey"
-                  show-password-on="click"
-                  type="password"
-                />
-              </NFormItem>
-              <NFormItem label="模型名">
-                <NInput v-model:value="settings.mainModel.model" />
-              </NFormItem>
-              <NFormItem label="思考强度（默认）">
-                <NSelect
-                  v-model:value="settings.mainModel.thinkingEffort"
-                  :options="THINKING_EFFORT_OPTIONS"
-                />
-              </NFormItem>
-              <NFormItem label="上下文窗口（Tokens）">
-                <NInputNumber
-                  v-model:value="settings.mainModel.contextTokens"
-                  class="w-full"
-                  :min="8192"
-                  :step="4096"
-                />
-              </NFormItem>
-              <NFormItem label="单轮最大输出（Tokens）">
-                <NInputNumber
-                  v-model:value="settings.mainModel.maxOutputTokens"
-                  class="w-full"
-                  :min="256"
-                  :step="512"
-                />
-              </NFormItem>
-              <NFormItem label="温度（Temperature）" :show-feedback="false">
-                <NInputNumber
-                  v-model:value="settings.mainModel.temperature"
-                  class="w-full"
-                  :max="2"
-                  :min="0"
-                  :step="0.1"
-                />
-              </NFormItem>
-              <NFormItem label="超时时间（毫秒）" :show-feedback="false">
-                <NInputNumber
-                  v-model:value="settings.mainModel.timeoutMs"
-                  class="w-full"
-                  :min="1000"
-                  :step="5000"
-                />
-              </NFormItem>
-            </div>
+        <NForm class="stack-md" label-placement="top" size="small">
+          <NCard size="small" title="主对话模型">
+            <SettingsFields
+              v-model:model="settings.mainModel"
+              :fields="MAIN_MODEL_FIELDS"
+            />
           </NCard>
 
-          <NCard size="small" title="分流小模型（无 @ 微批消息判定）">
-            <div class="form-grid-2">
-              <NFormItem label="API Base URL">
-                <NInput v-model:value="settings.gateModel.baseURL" />
-              </NFormItem>
-              <NFormItem label="API Key">
-                <NInput
-                  v-model:value="settings.gateModel.apiKey"
-                  show-password-on="click"
-                  type="password"
-                />
-              </NFormItem>
-              <NFormItem label="模型名">
-                <NInput v-model:value="settings.gateModel.model" />
-              </NFormItem>
-              <NFormItem label="最低放行置信度">
-                <NInputNumber
-                  v-model:value="settings.gateModel.minConfidence"
-                  class="w-full"
-                  :max="1"
-                  :min="0"
-                  :step="0.05"
-                />
-              </NFormItem>
-              <NFormItem label="微批合并窗口（毫秒）">
-                <NInputNumber
-                  v-model:value="settings.gateModel.batchWindowMs"
-                  class="w-full"
-                  :max="10000"
-                  :min="100"
-                  :step="100"
-                />
-              </NFormItem>
-              <NFormItem label="上下文消息条数">
-                <NInputNumber
-                  v-model:value="settings.gateModel.contextMessages"
-                  class="w-full"
-                  :max="40"
-                  :min="0"
-                />
-              </NFormItem>
-              <NFormItem label="超时时间（毫秒）">
-                <NInputNumber
-                  v-model:value="settings.gateModel.timeoutMs"
-                  class="w-full"
-                  :min="1000"
-                  :step="1000"
-                />
-              </NFormItem>
-              <NFormItem label="主动插话冷却窗口（分钟）">
-                <NInputNumber
-                  v-model:value="settings.gateModel.cooldownWindowMinutes"
-                  class="w-full"
-                  :max="60"
-                  :min="1"
-                />
-              </NFormItem>
-              <NFormItem label="主动插话软阈值（0 关闭）">
-                <NInputNumber
-                  v-model:value="settings.gateModel.proactiveSoftLimit"
-                  class="w-full"
-                  :max="50"
-                  :min="0"
-                />
-              </NFormItem>
-              <NFormItem label="冷却期主动插话最低置信度">
-                <NInputNumber
-                  v-model:value="settings.gateModel.cooldownMinConfidence"
-                  class="w-full"
-                  :max="1"
-                  :min="0"
-                  :step="0.05"
-                />
-              </NFormItem>
-            </div>
-            <div class="toggle-list">
-              <div class="toggle-row">
-                <div class="toggle-info">
-                  <span class="toggle-label">异常时 Fail-Closed</span>
-                  <span class="toggle-desc">
-                    分流报错时默认忽略而非放行乱回
-                  </span>
-                </div>
-                <NSwitch v-model:value="settings.gateModel.failClosed" />
-              </div>
-            </div>
+          <NCard size="small" title="分流小模型">
+            <SettingsFields
+              v-model:model="settings.gateModel"
+              :fields="GATE_MODEL_FIELDS"
+              :toggles="GATE_TOGGLES"
+            />
           </NCard>
 
           <NCard
             v-if="thinkingTasks.length > 0"
             size="small"
-            title="按任务覆盖参数（思考强度 / 输出上限）"
+            title="按任务覆盖参数"
           >
             <template #header-extra>
               <NSpace align="center" :size="8">
@@ -799,68 +834,75 @@ onMounted(() => {
                   v-if="taskOverrideCount > 0"
                   quaternary
                   size="tiny"
-                  @click="resetAllTaskOverrides"
+                  @click="
+                    settings.mainModel.taskThinkingEffort = {};
+                    settings.mainModel.taskMaxOutputTokens = {};
+                  "
                 >
                   全部恢复默认
                 </NButton>
               </NSpace>
             </template>
-            <div class="task-override-table">
-              <div class="task-override-head">
-                <span>任务</span>
-                <span>思考强度</span>
-                <span>最大输出（Tokens）</span>
+            <div class="task-head">
+              <span>任务</span>
+              <span>思考强度</span>
+              <span>最大输出（Tokens）</span>
+            </div>
+            <div v-for="task in thinkingTasks" :key="task.key" class="task-row">
+              <div class="task-name">
+                <span>{{ task.label }}</span>
+                <span class="mono sub-note muted">{{ task.key }}</span>
               </div>
-              <div
-                v-for="task in thinkingTasks"
-                :key="task.key"
-                class="task-override-row"
-              >
-                <div class="task-override-name">
-                  <span class="task-override-label">{{ task.label }}</span>
-                  <span class="mono task-override-key">{{ task.key }}</span>
-                </div>
-                <NSelect
-                  v-if="task.supportsThinking !== false"
-                  class="w-150"
-                  clearable
-                  :options="THINKING_EFFORT_OPTIONS"
-                  :placeholder="`默认 (${THINKING_SHORT_LABEL[defaultThinkingForTask(task)]})`"
-                  size="small"
-                  :value="
-                    settings.mainModel.taskThinkingEffort[task.key] ?? null
-                  "
-                  @update:value="
-                    (val: ThinkingEffort | null) =>
-                      setTaskThinking(task.key, val)
-                  "
-                />
-                <NText v-else class="sub-note" depth="3">—</NText>
-                <NInputNumber
-                  class="w-165"
-                  clearable
-                  :max="65536"
-                  :min="64"
-                  :placeholder="`默认 (${defaultMaxOutputForTask(task)})`"
-                  :show-button="false"
-                  size="small"
-                  :step="256"
-                  :value="
-                    settings.mainModel.taskMaxOutputTokens[task.key] ?? null
-                  "
-                  @update:value="
-                    (val: number | null) =>
-                      setTaskMaxOutputTokens(task.key, val)
-                  "
-                />
-              </div>
+              <NSelect
+                v-if="task.supportsThinking"
+                class="w-sm"
+                clearable
+                :options="THINKING_OPTIONS"
+                :placeholder="`默认 (${THINKING_LABELS[task.defaultThinking]})`"
+                size="small"
+                :value="settings.mainModel.taskThinkingEffort[task.key] ?? null"
+                @update:value="
+                  (v: ThinkingEffort | null) => {
+                    settings!.mainModel.taskThinkingEffort = setTaskOverride(
+                      settings!.mainModel.taskThinkingEffort,
+                      task.key,
+                      v,
+                    );
+                  }
+                "
+              />
+              <NText v-else class="sub-note" depth="3">—</NText>
+              <NInputNumber
+                class="w-md"
+                clearable
+                :max="65536"
+                :min="64"
+                :placeholder="`默认 (${task.defaultMaxOutputTokens})`"
+                :show-button="false"
+                size="small"
+                :step="256"
+                :value="
+                  settings.mainModel.taskMaxOutputTokens[task.key] ?? null
+                "
+                @update:value="
+                  (v: number | null) => {
+                    settings!.mainModel.taskMaxOutputTokens = setTaskOverride(
+                      settings!.mainModel.taskMaxOutputTokens,
+                      task.key,
+                      typeof v === 'number' && Number.isFinite(v)
+                        ? Math.round(v)
+                        : null,
+                    );
+                  }
+                "
+              />
             </div>
           </NCard>
         </NForm>
       </NTabPane>
 
       <NTabPane name="media" tab="多模态识别">
-        <NForm class="settings-stack" label-placement="top" size="small">
+        <NForm class="stack-md" label-placement="top" size="small">
           <NCard size="small" title="图片识别">
             <template #header-extra>
               <NSpace align="center" :size="8">
@@ -868,127 +910,48 @@ onMounted(() => {
                 <NSwitch v-model:value="settings.media.autoAnalyzeImages" />
               </NSpace>
             </template>
-            <div class="form-grid-2">
-              <NFormItem label="视觉模型 Base URL（留空沿用主模型）">
-                <NInput v-model:value="settings.media.visionBaseURL" />
-              </NFormItem>
-              <NFormItem label="视觉模型 API Key（留空沿用主模型）">
-                <NInput
-                  v-model:value="settings.media.visionApiKey"
-                  show-password-on="click"
-                  type="password"
-                />
-              </NFormItem>
-              <NFormItem label="视觉模型名称">
-                <NInput
-                  v-model:value="settings.media.visionModel"
-                  placeholder="留空则使用 mainModel.model"
-                />
-              </NFormItem>
-            </div>
-            <div class="toggle-list">
-              <div class="toggle-row">
-                <span class="toggle-label">自动展开合并转发消息</span>
-                <NSwitch v-model:value="settings.media.expandForwards" />
-              </div>
-            </div>
+            <SettingsFields
+              v-model:model="settings.media"
+              :fields="VISION_FIELDS"
+              :toggles="VISION_TOGGLES"
+            />
           </NCard>
 
           <NCard size="small" title="语音转写">
             <template #header-extra>
               <NSpace align="center" :size="8">
-                <NText class="sub-note" depth="3">自动转写 QQ 语音</NText>
+                <NText class="sub-note" depth="3">自动转写语音</NText>
                 <NSwitch v-model:value="settings.media.autoTranscribeAudio" />
               </NSpace>
             </template>
-            <div class="form-grid-2">
-              <NFormItem label="语音转写 Base URL">
-                <NInput v-model:value="settings.media.audioBaseURL" />
-              </NFormItem>
-              <NFormItem label="语音转写 API Key">
-                <NInput
-                  v-model:value="settings.media.audioApiKey"
-                  show-password-on="click"
-                  type="password"
-                />
-              </NFormItem>
-              <NFormItem label="Whisper 模型名称" :show-feedback="false">
-                <NInput v-model:value="settings.media.audioModel" />
-              </NFormItem>
-            </div>
+            <SettingsFields
+              v-model:model="settings.media"
+              :fields="AUDIO_FIELDS"
+            />
           </NCard>
         </NForm>
       </NTabPane>
 
       <NTabPane name="policy" tab="门控策略">
-        <NForm class="settings-stack" label-placement="top" size="small">
+        <NForm class="stack-md" label-placement="top" size="small">
           <NCard size="small" title="默认接入策略">
-            <div class="form-grid-2">
-              <NFormItem label="私聊响应范围">
-                <NSelect
-                  v-model:value="settings.policy.privateAccessMode"
-                  :options="[
-                    { label: '所有私聊（默认）', value: 'all' },
-                    {
-                      label: '仅管理员及网协在籍成员',
-                      value: 'members_and_admins',
-                    },
-                    {
-                      label: '仅管理员（含网协管理层）',
-                      value: 'admins_only',
-                    },
-                  ]"
-                />
-              </NFormItem>
-              <NFormItem label="新群聊默认模式">
-                <NSelect
-                  v-model:value="settings.policy.groupDefaultMode"
-                  :options="[
-                    { label: '仅提及（mention_only）', value: 'mention_only' },
-                    {
-                      label: '智能观察（smart_observe）',
-                      value: 'smart_observe',
-                    },
-                    { label: '关闭（off）', value: 'off' },
-                  ]"
-                />
-              </NFormItem>
-            </div>
-            <div class="toggle-list">
-              <div class="toggle-row">
-                <span class="toggle-label">新私聊默认启用</span>
-                <NSwitch
-                  v-model:value="settings.policy.privateDefaultEnabled"
-                />
-              </div>
-              <div class="toggle-row">
-                <div class="toggle-info">
-                  <span class="toggle-label">管理员直连跳过小模型</span>
-                  <span class="toggle-desc">
-                    管理员 @ / 引用 / 私聊消息直接进入主对话
-                  </span>
-                </div>
-                <NSwitch v-model:value="settings.policy.adminBypassGate" />
-              </div>
-            </div>
+            <SettingsFields
+              v-model:model="settings.policy"
+              :fields="POLICY_FIELDS"
+              :toggles="POLICY_TOGGLES"
+            />
           </NCard>
-
           <NCard size="small" title="权限白名单">
-            <NFormItem label="管理员 QQ 列表">
-              <NDynamicTags v-model:value="settings.policy.adminQQs" />
-            </NFormItem>
-            <NFormItem
-              label="允许群聊白名单（留空不限制，填写后仅监听和响应指定群号）"
-              :show-feedback="false"
-            >
-              <NDynamicTags v-model:value="settings.policy.allowedGroups" />
-            </NFormItem>
+            <SettingsFields
+              v-model:model="settings.policy"
+              :fields="POLICY_ALLOWLIST_FIELDS"
+            />
           </NCard>
         </NForm>
       </NTabPane>
 
       <NTabPane name="digest" tab="文库摘要">
-        <NForm class="settings-stack" label-placement="top" size="small">
+        <NForm class="stack-md" label-placement="top" size="small">
           <NCard size="small" title="Bunko 云文档">
             <template #header-extra>
               <NSpace align="center" :size="8">
@@ -1013,27 +976,11 @@ onMounted(() => {
                 </NButton>
               </NSpace>
             </template>
-            <NFormItem
-              label="自动记录默认目录（非主动要求记录的内容默认写入此处）"
-              :show-feedback="false"
-            >
-              <NSelect
-                v-if="bunkoFolders.length > 0"
-                clearable
-                filterable
-                :options="bunkoFolderSelectOptions"
-                placeholder="选择 Bunko 目录（留空写根目录）"
-                :value="settings.bunko.autoRecordFolderId"
-                @update:value="
-                  (v) => (settings!.bunko.autoRecordFolderId = v ?? '')
-                "
-              />
-              <NInput
-                v-else
-                v-model:value="settings.bunko.autoRecordFolderId"
-                placeholder="可选 Bunko 目录 UUID（留空写根目录）"
-              />
-            </NFormItem>
+            <SettingsFields
+              v-model:model="settings.bunko"
+              :bunko-folder-options
+              :fields="BUNKO_FIELDS"
+            />
           </NCard>
 
           <NCard size="small" title="群聊讨论摘要">
@@ -1043,56 +990,18 @@ onMounted(() => {
                 <NSwitch v-model:value="settings.groupDigest.enabled" />
               </NSpace>
             </template>
-            <div class="form-grid-3">
-              <NFormItem label="巡检间隔（分钟）">
-                <NInputNumber
-                  v-model:value="settings.groupDigest.intervalMinutes"
-                  class="w-full"
-                  :min="5"
-                />
-              </NFormItem>
-              <NFormItem label="最少新增消息数阈值">
-                <NInputNumber
-                  v-model:value="settings.groupDigest.minMessages"
-                  class="w-full"
-                  :min="1"
-                />
-              </NFormItem>
-              <NFormItem label="目标目录（留空写根目录）">
-                <NSelect
-                  v-if="bunkoFolders.length > 0"
-                  clearable
-                  filterable
-                  :options="bunkoFolderSelectOptions"
-                  placeholder="选择 Bunko 目录"
-                  :value="settings.groupDigest.folderId"
-                  @update:value="
-                    (v) => (settings!.groupDigest.folderId = v ?? '')
-                  "
-                />
-                <NInput
-                  v-else
-                  v-model:value="settings.groupDigest.folderId"
-                  placeholder="可选 Bunko 目录 UUID"
-                />
-              </NFormItem>
-            </div>
-            <NFormItem label="纳入摘要的群号列表">
-              <NDynamicTags v-model:value="settings.groupDigest.groups" />
-            </NFormItem>
-            <NFormItem label="摘要整理提示词" :show-feedback="false">
-              <NInput
-                v-model:value="settings.groupDigest.prompt"
-                :rows="3"
-                type="textarea"
-              />
-            </NFormItem>
+            <SettingsFields
+              v-model:model="settings.groupDigest"
+              :bunko-folder-options
+              :cols="3"
+              :fields="DIGEST_FIELDS"
+            />
           </NCard>
         </NForm>
       </NTabPane>
 
       <NTabPane name="guild" tab="公会联动">
-        <NForm class="settings-stack" label-placement="top" size="small">
+        <NForm class="stack-md" label-placement="top" size="small">
           <NCard v-if="envSummary" size="small" title="连接状态及手动触发">
             <template #header-extra>
               <NButton
@@ -1109,8 +1018,8 @@ onMounted(() => {
                 打开公会看板
               </NButton>
             </template>
-            <div class="guild-status-bar">
-              <NSpace align="center" :size="8">
+            <div class="guild-bar">
+              <NSpace :size="8">
                 <NTag
                   size="small"
                   :type="envSummary.guildConfigured ? 'success' : 'default'"
@@ -1125,37 +1034,28 @@ onMounted(() => {
                     envSummary.guildStreamConnected ? 'success' : 'default'
                   "
                 >
-                  实时事件流：{{
+                  事件流：{{
                     envSummary.guildStreamConnected ? "已连接" : "未连接"
                   }}
                 </NTag>
               </NSpace>
               <NSpace :size="8" wrap>
                 <NButton
-                  :disabled="!envSummary.guildConfigured"
-                  :loading="triggeringGuild === 'due'"
-                  size="small"
-                  @click="triggerGuildTask('due')"
-                >
-                  触发到期提醒
-                </NButton>
-                <NButton
-                  :disabled="!envSummary.guildConfigured"
-                  :loading="triggeringGuild === 'assignments'"
-                  size="small"
-                  @click="triggerGuildTask('assignments')"
-                >
-                  触发新指派通知
-                </NButton>
-                <NButton
+                  v-for="[key, label, needBunko] in [
+                    ['due', '触发到期提醒', false],
+                    ['assignments', '触发新指派通知', false],
+                    ['weekly', '生成本周周报', true],
+                  ] as const"
+                  :key
                   :disabled="
-                    !envSummary.guildConfigured || !envSummary.bunkoConfigured
+                    !envSummary.guildConfigured ||
+                    (needBunko && !envSummary.bunkoConfigured)
                   "
-                  :loading="triggeringGuild === 'weekly'"
+                  :loading="triggeringGuild === key"
                   size="small"
-                  @click="triggerGuildTask('weekly')"
+                  @click="triggerGuildTask(key)"
                 >
-                  生成本周周报
+                  {{ label }}
                 </NButton>
               </NSpace>
             </div>
@@ -1168,71 +1068,23 @@ onMounted(() => {
                 <NSwitch v-model:value="settings.guildAutomation.enabled" />
               </NSpace>
             </template>
-            <div class="form-grid-3">
-              <NFormItem label="巡检周期（秒）">
-                <NInputNumber
-                  v-model:value="settings.guildAutomation.pollSeconds"
-                  class="w-full"
-                  :min="10"
-                />
-              </NFormItem>
-              <NFormItem label="临期提前小时数">
-                <NInputNumber
-                  v-model:value="settings.guildAutomation.dueAdvanceHours"
-                  class="w-full"
-                  :min="0.5"
-                  :step="1"
-                />
-              </NFormItem>
-              <NFormItem label="Bunko 周报归档目录">
-                <NSelect
-                  v-if="bunkoFolders.length > 0"
-                  clearable
-                  filterable
-                  :options="bunkoFolderSelectOptions"
-                  placeholder="选择 Bunko 周报目录"
-                  :value="settings.guildAutomation.weeklyFolderId"
-                  @update:value="
-                    (v) => (settings!.guildAutomation.weeklyFolderId = v ?? '')
-                  "
-                />
-                <NInput
-                  v-else
-                  v-model:value="settings.guildAutomation.weeklyFolderId"
-                  placeholder="留空写工作区根目录"
-                />
-              </NFormItem>
-            </div>
-            <div class="toggle-list">
-              <div class="toggle-row">
-                <span class="toggle-label">开启临期提醒</span>
-                <NSwitch
-                  v-model:value="settings.guildAutomation.dueReminderEnabled"
-                />
-              </div>
-              <div class="toggle-row">
-                <span class="toggle-label">开启新指派私信提醒</span>
-                <NSwitch
-                  v-model:value="settings.guildAutomation.assignmentsEnabled"
-                />
-              </div>
-              <div class="toggle-row">
-                <span class="toggle-label">开启每周公会周报</span>
-                <NSwitch
-                  v-model:value="settings.guildAutomation.weeklyReportEnabled"
-                />
-              </div>
-              <div class="toggle-row">
-                <span class="toggle-label">自定义周报触发时刻</span>
-                <NSwitch v-model:value="customWeeklyEnabled" />
-              </div>
+            <SettingsFields
+              v-model:model="settings.guildAutomation"
+              :bunko-folder-options
+              :cols="3"
+              :fields="GUILD_FIELDS"
+              :toggles="GUILD_TOGGLES"
+            />
+            <div class="custom-weekly-row">
+              <span>自定义周报触发时刻</span>
+              <NSwitch v-model:value="customWeeklyEnabled" />
             </div>
             <div v-if="customWeeklyEnabled" class="form-grid-2 mt-md">
               <NFormItem label="每周触发日" :show-feedback="false">
                 <NSelect
                   v-model:value="weeklyDays"
                   multiple
-                  :options="weekdayOptions"
+                  :options="WEEKDAY_OPTIONS"
                 />
               </NFormItem>
               <NFormItem label="触发时刻（HH:mm）" :show-feedback="false">
@@ -1244,131 +1096,24 @@ onMounted(() => {
       </NTabPane>
 
       <NTabPane name="social" tab="拟人互动">
-        <NForm class="settings-stack" label-placement="top" size="small">
-          <NCard size="small" title="分群表达风格提炼">
+        <NForm class="stack-md" label-placement="top" size="small">
+          <NCard
+            v-for="card in SOCIAL_CARDS"
+            :key="card.title"
+            size="small"
+            :title="card.title"
+          >
             <template #header-extra>
-              <NSpace align="center" :size="8">
-                <NText class="sub-note" depth="3">后台定时提炼</NText>
-                <NSwitch v-model:value="settings.social.styleDistillEnabled" />
-              </NSpace>
+              <NSwitch
+                :value="Boolean(settings.social[card.toggleKey])"
+                @update:value="(v) => (settings!.social[card.toggleKey] = v)"
+              />
             </template>
-            <div class="form-grid-2">
-              <NFormItem label="提炼周期（小时）" :show-feedback="false">
-                <NInputNumber
-                  v-model:value="settings.social.styleDistillIntervalHours"
-                  class="w-full"
-                  :max="168"
-                  :min="1"
-                />
-              </NFormItem>
-              <NFormItem label="周期内最少新增消息数" :show-feedback="false">
-                <NInputNumber
-                  v-model:value="settings.social.styleDistillMinMessages"
-                  class="w-full"
-                  :max="500"
-                  :min="10"
-                />
-              </NFormItem>
-            </div>
-          </NCard>
-
-          <NCard size="small" title="群内黑话词典提炼">
-            <template #header-extra>
-              <NSpace align="center" :size="8">
-                <NText class="sub-note" depth="3">后台自动提炼</NText>
-                <NSwitch v-model:value="settings.social.jargonLearnEnabled" />
-              </NSpace>
-            </template>
-            <div class="form-grid-2">
-              <NFormItem label="提炼周期（小时）">
-                <NInputNumber
-                  v-model:value="settings.social.jargonIntervalHours"
-                  class="w-full"
-                  :max="168"
-                  :min="1"
-                />
-              </NFormItem>
-              <NFormItem label="周期内最少新增消息数">
-                <NInputNumber
-                  v-model:value="settings.social.jargonMinMessages"
-                  class="w-full"
-                  :max="500"
-                  :min="10"
-                />
-              </NFormItem>
-            </div>
-            <div class="toggle-list">
-              <div class="toggle-row">
-                <div class="toggle-info">
-                  <span class="toggle-label">自动审核通过</span>
-                  <span class="toggle-desc">
-                    关闭后新提炼黑话进入待审核状态
-                  </span>
-                </div>
-                <NSwitch v-model:value="settings.social.jargonAutoApprove" />
-              </div>
-            </div>
-          </NCard>
-
-          <NCard size="small" title="成员轻量印象卡">
-            <template #header-extra>
-              <NSpace align="center" :size="8">
-                <NText class="sub-note" depth="3">后台低频更新</NText>
-                <NSwitch
-                  v-model:value="settings.social.impressionUpdateEnabled"
-                />
-              </NSpace>
-            </template>
-            <div class="form-grid-2">
-              <NFormItem label="更新周期（小时）" :show-feedback="false">
-                <NInputNumber
-                  v-model:value="settings.social.impressionIntervalHours"
-                  class="w-full"
-                  :max="168"
-                  :min="1"
-                />
-              </NFormItem>
-              <NFormItem label="周期内最少发言条数" :show-feedback="false">
-                <NInputNumber
-                  v-model:value="settings.social.impressionMinMessages"
-                  class="w-full"
-                  :max="200"
-                  :min="3"
-                />
-              </NFormItem>
-            </div>
-          </NCard>
-
-          <NCard size="small" title="表情包库自动收集">
-            <template #header-extra>
-              <NSpace align="center" :size="8">
-                <NText class="sub-note" depth="3">自动收集群内表情包</NText>
-                <NSwitch
-                  v-model:value="settings.social.stickerCollectEnabled"
-                />
-              </NSpace>
-            </template>
-            <div class="form-grid-2">
-              <NFormItem label="自动收集上限（张）">
-                <NInputNumber
-                  v-model:value="settings.social.stickerMaxCount"
-                  class="w-full"
-                  :max="2000"
-                  :min="10"
-                />
-              </NFormItem>
-            </div>
-            <div class="toggle-list">
-              <div class="toggle-row">
-                <div class="toggle-info">
-                  <span class="toggle-label">自动审核通过</span>
-                  <span class="toggle-desc">
-                    关闭后自动收集的表情包需人工审核上架
-                  </span>
-                </div>
-                <NSwitch v-model:value="settings.social.stickerAutoApprove" />
-              </div>
-            </div>
+            <SettingsFields
+              v-model:model="settings.social"
+              :fields="card.fields"
+              :toggles="card.toggles"
+            />
           </NCard>
         </NForm>
       </NTabPane>
@@ -1385,7 +1130,7 @@ onMounted(() => {
         <StorageMaintenancePane
           v-model:policy="settings.storage"
           :storage
-          @purged="loadSettings"
+          @purged="loadStorage"
         />
       </NTabPane>
     </NTabs>
@@ -1402,63 +1147,8 @@ onMounted(() => {
   padding-top: 14px;
 }
 
-.settings-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.form-grid-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 2px 20px;
-}
-
-.form-grid-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 2px 16px;
-}
-
-.toggle-list {
-  display: flex;
-  flex-direction: column;
-  margin-top: 4px;
-  border-top: 1px solid var(--berry-border);
-}
-
-.toggle-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--berry-border);
-}
-
-.toggle-row:last-child {
-  padding-bottom: 2px;
-  border-bottom: none;
-}
-
-.toggle-info {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.toggle-label {
-  font-size: 13px;
-  color: var(--berry-text);
-}
-
-.toggle-desc {
-  font-size: 12px;
-  color: var(--berry-muted);
-}
-
-.guild-status-bar {
+.guild-bar,
+.custom-weekly-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1466,69 +1156,44 @@ onMounted(() => {
   gap: 10px;
 }
 
-.task-override-table {
-  display: flex;
-  flex-direction: column;
+.custom-weekly-row {
+  padding-top: 10px;
+  border-top: 1px solid var(--berry-border);
 }
 
-.task-override-head,
-.task-override-row {
+.task-head,
+.task-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 150px 165px;
+  grid-template-columns: minmax(0, 1fr) 135px 185px;
   align-items: center;
   gap: 12px;
-}
-
-.task-override-head {
-  padding: 0 4px 8px;
-  border-bottom: 1px solid var(--berry-border);
-  font-size: 12px;
-  color: var(--berry-muted);
-}
-
-.task-override-row {
   padding: 7px 4px;
   border-bottom: 1px solid var(--berry-border);
 }
 
-.task-override-row:last-child {
+.task-head {
+  padding-top: 0;
+  font-size: 12px;
+  color: var(--berry-muted);
+}
+
+.task-row:last-child {
   border-bottom: none;
 }
 
-.task-override-name {
+.task-name {
   min-width: 0;
   display: flex;
   align-items: baseline;
   gap: 8px;
 }
 
-.task-override-label {
-  font-size: 13px;
-  color: var(--berry-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.task-override-key {
-  font-size: 11px;
-  color: var(--berry-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 @media (max-width: 780px) {
-  .form-grid-2,
-  .form-grid-3 {
-    grid-template-columns: 1fr;
-  }
-
-  .task-override-head {
+  .task-head {
     display: none;
   }
 
-  .task-override-row {
+  .task-row {
     grid-template-columns: 1fr;
     gap: 6px;
   }

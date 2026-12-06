@@ -1,8 +1,9 @@
-import { EventSourceParserStream } from "eventsource-parser/stream";
+import { LRUCache } from "lru-cache";
 import type { $Fetch } from "ofetch";
 import { FetchError, ofetch } from "ofetch";
 
 import type { EnvConfig } from "../config/env.ts";
+import type { SseRequestOptions } from "../utils/sse.ts";
 
 export interface GuildNodeSummary {
   id: number;
@@ -51,58 +52,33 @@ export interface GuildNodeDetail extends GuildNodeSummary {
   children: GuildNodeSummary[];
 }
 
-export interface GuildProgressComment {
-  id: number;
-  nodeId: number;
-  author: GuildUserSummary;
-  body: string;
-  createdAt: string;
-  reactions: { emoji: string; count: number; reactedByMe: boolean }[];
-}
-
-export interface GuildProgressDescriptionChange {
-  id: number;
-  nodeId: number;
-  author: GuildUserSummary;
-  before: string;
-  after: string;
-  createdAt: string;
-}
-
-export type GuildProgressItem =
-  | { kind: "comment"; comment: GuildProgressComment }
-  | {
-      kind: "description_change";
-      descriptionChange: GuildProgressDescriptionChange;
-    };
-
 export interface GuildProgressList {
-  items: GuildProgressItem[];
+  items: (
+    | {
+        kind: "comment";
+        comment: {
+          id: number;
+          nodeId: number;
+          author: GuildUserSummary;
+          body: string;
+          createdAt: string;
+          reactions: { emoji: string; count: number; reactedByMe: boolean }[];
+        };
+      }
+    | {
+        kind: "description_change";
+        descriptionChange: {
+          id: number;
+          nodeId: number;
+          author: GuildUserSummary;
+          before: string;
+          after: string;
+          createdAt: string;
+        };
+      }
+  )[];
   hasMore: boolean;
   nextBefore: { createdAt: string; kind: string; id: number } | null;
-}
-
-export interface GuildCreateNodeInput {
-  parentId: number | null;
-  title: string;
-  description?: string;
-  dueAt?: string | null;
-  tags?: string[];
-  leaderSubjects?: string[];
-  memberSubjects?: string[];
-}
-
-export interface GuildUpdateNodeInput {
-  title: string;
-  description: string;
-  dueAt: string | null;
-  tags: string[];
-  completed: boolean;
-}
-
-export interface GuildReplaceMembersInput {
-  leaders: string[];
-  members: string[];
 }
 
 export interface GuildEvent {
@@ -114,48 +90,7 @@ export interface GuildEvent {
   createdAt: string;
 }
 
-export interface GuildEventListResponse {
-  items: GuildEvent[];
-  hasMore: boolean;
-  nextAfter: number;
-  latestId: number;
-  serverTime: string;
-}
-
-export interface GuildDueNodeItem {
-  id: number;
-  parentId: number | null;
-  title: string;
-  dueAt: string;
-  leaders: string[];
-  members: string[];
-  overdue: boolean;
-}
-
-export interface GuildDueNodesResponse {
-  items: GuildDueNodeItem[];
-  serverTime: string;
-}
-
-export interface GuildActivitySummaryNode {
-  id: number;
-  parentId: number | null;
-  title: string;
-  dueAt: string | null;
-  completedAt: string | null;
-  createdAt: string;
-}
-
-export interface GuildActivitySummaryComment {
-  id: number;
-  nodeId: number;
-  nodeTitle: string;
-  authorSubject: string;
-  bodyPreview: string;
-  createdAt: string;
-}
-
-export interface GuildActivitySummary {
+interface GuildActivitySummary {
   start: string;
   end: string;
   snapshotAt: string;
@@ -164,25 +99,10 @@ export interface GuildActivitySummary {
   commentCount: number;
   openCount: number;
   overdueCount: number;
-  createdNodes: GuildActivitySummaryNode[];
-  completedNodes: GuildActivitySummaryNode[];
-  recentComments: GuildActivitySummaryComment[];
-  overdueNodes: GuildActivitySummaryNode[];
-}
-
-export interface GuildDueNodesParams {
-  since?: string;
-  advanceHours?: number;
-  dueAfter?: string;
-  dueBefore?: string;
-  includeOverdue?: boolean;
-  limit?: number;
-}
-
-export interface GuildSseFrame {
-  id?: string;
-  event: string;
-  data: string;
+  createdNodes: { id: number; title: string }[];
+  completedNodes: { id: number; title: string }[];
+  recentComments: { nodeId: number; nodeTitle: string; bodyPreview: string }[];
+  overdueNodes: { id: number; title: string; dueAt: string | null }[];
 }
 
 export class GuildInternalClient {
@@ -190,6 +110,12 @@ export class GuildInternalClient {
   #token: string;
   #publicUrl: string;
   #api: $Fetch;
+  #nodeListCache = new LRUCache<string, GuildNodeSummary[]>({
+    max: 64,
+    ttl: 15_000,
+  });
+
+  #nodeListInFlight = new Map<string, Promise<GuildNodeSummary[]>>();
 
   constructor(
     env: Pick<
@@ -212,18 +138,65 @@ export class GuildInternalClient {
     return Boolean(this.#apiUrl && this.#token);
   }
 
+  public assertEnabled(): void {
+    if (!this.enabled) {
+      throw new Error(
+        "Guild 内部服务接口未配置（BERRY_GUILD_API_URL / BERRY_GUILD_INTERNAL_TOKEN）",
+      );
+    }
+  }
+
   public nodeUrl(nodeId: number): string {
     return this.#publicUrl
       ? `${this.#publicUrl}/nodes/${nodeId}`
       : `/nodes/${nodeId}`;
   }
 
-  public listNodes(actorSubject: string): Promise<GuildNodeSummary[]> {
-    return this.#request<GuildNodeSummary[]>(
+  public eventStreamRequest(after: number): SseRequestOptions {
+    this.assertEnabled();
+
+    return {
+      url: `${this.#apiUrl}/api/internal/events/stream`,
+      query: { after },
+      headers: {
+        "Authorization": `Bearer ${this.#token}`,
+        "Last-Event-ID": String(after),
+      },
+    };
+  }
+
+  public async listNodes(actorSubject: string): Promise<GuildNodeSummary[]> {
+    const cached = this.#nodeListCache.get(actorSubject);
+
+    if (cached) {
+      return cached;
+    }
+
+    const pending = this.#nodeListInFlight.get(actorSubject);
+
+    if (pending) {
+      return pending;
+    }
+
+    const task = this.#request<GuildNodeSummary[]>(
       "GET",
       "/api/internal/nodes",
       actorSubject,
-    );
+    )
+      .then((nodes) => {
+        this.#nodeListCache.set(actorSubject, nodes);
+
+        return nodes;
+      })
+      .finally(() => {
+        if (this.#nodeListInFlight.get(actorSubject) === task) {
+          this.#nodeListInFlight.delete(actorSubject);
+        }
+      });
+
+    this.#nodeListInFlight.set(actorSubject, task);
+
+    return task;
   }
 
   public async listNodeTree(
@@ -252,26 +225,20 @@ export class GuildInternalClient {
     const buildNode = (
       node: GuildNodeSummary,
       depth: number,
-    ): GuildNodeTreeItem => {
-      const kids =
+    ): GuildNodeTreeItem => ({
+      id: node.id,
+      title: node.title,
+      completed: Boolean(node.completedAt),
+      dueAt: node.dueAt,
+      tags: node.tags,
+      childCount: node.childCount,
+      commentCount: node.commentCount,
+      url: this.nodeUrl(node.id),
+      children:
         depth < maxDepth
-          ? (byParent.get(node.id) ?? []).map((child) =>
-              buildNode(child, depth + 1),
-            )
-          : [];
-
-      return {
-        id: node.id,
-        title: node.title,
-        completed: Boolean(node.completedAt),
-        dueAt: node.dueAt,
-        tags: node.tags,
-        childCount: node.childCount,
-        commentCount: node.commentCount,
-        url: this.nodeUrl(node.id),
-        children: kids,
-      };
-    };
+          ? (byParent.get(node.id) ?? []).map((c) => buildNode(c, depth + 1))
+          : [],
+    });
 
     const topNodes =
       options.rootId === undefined
@@ -291,28 +258,28 @@ export class GuildInternalClient {
     limit = 100,
   ): Promise<(GuildNodeSummary & { pathTitles: string[]; url: string })[]> {
     const all = await this.listNodes(actorSubject);
-    const byId = new Map(all.map((node) => [node.id, node]));
+    const byId = new Map(all.map((n) => [n.id, n]));
     const needle = query.trim().toLowerCase();
-
     const pathOf = (node: GuildNodeSummary): string[] => {
       const chain: string[] = [];
-      let current: GuildNodeSummary | undefined = node;
+      const seen = new Set<number>();
+      let cur: GuildNodeSummary | undefined = node;
 
-      while (current) {
-        chain.unshift(current.title);
-        current =
-          current.parentId === null ? undefined : byId.get(current.parentId);
+      while (cur && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        chain.push(cur.title);
+        cur = cur.parentId === null ? undefined : byId.get(cur.parentId);
       }
 
-      return chain;
+      return chain.reverse();
     };
 
     const matches = needle
       ? all.filter(
-          (node) =>
-            String(node.id) === needle ||
-            node.title.toLowerCase().includes(needle) ||
-            node.tags.some((tag) => tag.toLowerCase().includes(needle)),
+          (n) =>
+            String(n.id) === needle ||
+            n.title.toLowerCase().includes(needle) ||
+            n.tags.some((t) => t.toLowerCase().includes(needle)),
         )
       : all;
 
@@ -323,17 +290,15 @@ export class GuildInternalClient {
     }));
   }
 
-  public async getNode(
+  public getNode(
     actorSubject: string,
     nodeId: number,
   ): Promise<GuildNodeDetail & { url: string }> {
-    const detail = await this.#request<GuildNodeDetail>(
+    return this.#nodeRequest(
       "GET",
       `/api/internal/nodes/${nodeId}`,
       actorSubject,
     );
-
-    return { ...detail, url: this.nodeUrl(detail.id) };
   }
 
   public listProgress(
@@ -348,33 +313,43 @@ export class GuildInternalClient {
     );
   }
 
-  public async createNode(
+  public createNode(
     actorSubject: string,
-    input: GuildCreateNodeInput,
+    input: {
+      parentId: number | null;
+      title: string;
+      description?: string;
+      dueAt?: string | null;
+      tags?: string[];
+      leaderSubjects?: string[];
+      memberSubjects?: string[];
+    },
   ): Promise<GuildNodeDetail & { url: string }> {
-    const detail = await this.#request<GuildNodeDetail>(
+    return this.#nodeRequest(
       "POST",
       "/api/internal/nodes",
       actorSubject,
       input,
     );
-
-    return { ...detail, url: this.nodeUrl(detail.id) };
   }
 
-  public async updateNode(
+  public updateNode(
     actorSubject: string,
     nodeId: number,
-    input: GuildUpdateNodeInput,
+    input: {
+      title: string;
+      description: string;
+      dueAt: string | null;
+      tags: string[];
+      completed: boolean;
+    },
   ): Promise<GuildNodeDetail & { url: string }> {
-    const detail = await this.#request<GuildNodeDetail>(
+    return this.#nodeRequest(
       "PUT",
       `/api/internal/nodes/${nodeId}`,
       actorSubject,
       input,
     );
-
-    return { ...detail, url: this.nodeUrl(detail.id) };
   }
 
   public addComment(
@@ -382,7 +357,7 @@ export class GuildInternalClient {
     nodeId: number,
     body: string,
   ): Promise<{ id: number; body: string; createdAt: string }> {
-    return this.#request<{ id: number; body: string; createdAt: string }>(
+    return this.#request(
       "POST",
       `/api/internal/nodes/${nodeId}/comments`,
       actorSubject,
@@ -390,122 +365,102 @@ export class GuildInternalClient {
     );
   }
 
-  public async moveNode(
+  public moveNode(
     actorSubject: string,
     nodeId: number,
     parentId: number | null,
   ): Promise<GuildNodeDetail & { url: string }> {
-    const detail = await this.#request<GuildNodeDetail>(
+    return this.#nodeRequest(
       "PUT",
       `/api/internal/nodes/${nodeId}/move`,
       actorSubject,
       { parentId },
     );
-
-    return { ...detail, url: this.nodeUrl(detail.id) };
   }
 
-  public async replaceMembers(
+  public replaceMembers(
     actorSubject: string,
     nodeId: number,
-    input: GuildReplaceMembersInput,
+    input: { leaders: string[]; members: string[] },
   ): Promise<GuildNodeDetail & { url: string }> {
-    const detail = await this.#request<GuildNodeDetail>(
+    return this.#nodeRequest(
       "PUT",
       `/api/internal/nodes/${nodeId}/members`,
       actorSubject,
       input,
     );
-
-    return { ...detail, url: this.nodeUrl(detail.id) };
   }
 
-  public listEvents(after = 0, limit = 50): Promise<GuildEventListResponse> {
-    return this.#serviceGet<GuildEventListResponse>("/api/internal/events", {
-      after,
-      limit,
+  public listEvents(
+    after = 0,
+    limit = 50,
+  ): Promise<{
+    items: GuildEvent[];
+    hasMore: boolean;
+    nextAfter: number;
+    latestId: number;
+    serverTime: string;
+  }> {
+    return this.#fetchJson("GET", "/api/internal/events", {
+      query: { after, limit },
     });
   }
 
   public listDueNodes(
-    query: GuildDueNodesParams = {},
-  ): Promise<GuildDueNodesResponse> {
-    return this.#serviceGet<GuildDueNodesResponse>(
-      "/api/internal/due-nodes",
-      Object.fromEntries(
+    query: {
+      since?: string;
+      advanceHours?: number;
+      dueAfter?: string;
+      dueBefore?: string;
+      includeOverdue?: boolean;
+      limit?: number;
+    } = {},
+  ): Promise<{
+    items: {
+      id: number;
+      parentId: number | null;
+      title: string;
+      dueAt: string;
+      leaders: string[];
+      members: string[];
+      overdue: boolean;
+    }[];
+    serverTime: string;
+  }> {
+    return this.#fetchJson("GET", "/api/internal/due-nodes", {
+      query: Object.fromEntries(
         Object.entries(query).filter(([, value]) => value !== undefined),
       ),
-    );
+    });
   }
 
   public getActivitySummary(
     start?: string,
     end?: string,
   ): Promise<GuildActivitySummary> {
-    return this.#serviceGet<GuildActivitySummary>(
-      "/api/internal/activity-summary",
-      {
-        ...(start ? { start } : {}),
-        ...(end ? { end } : {}),
-      },
-    );
-  }
-
-  public async *streamEvents(
-    after: number,
-    signal: AbortSignal,
-    onOpen?: () => void,
-  ): AsyncGenerator<GuildSseFrame> {
-    this.assertEnabled();
-
-    const res = await this.#api.raw("/api/internal/events/stream", {
-      method: "GET",
-      query: { after },
-      headers: {
-        "Accept": "text/event-stream",
-        "Last-Event-ID": String(after),
-      },
-      responseType: "stream",
-      timeout: undefined,
-      signal,
-      ignoreResponseError: true,
+    return this.#fetchJson("GET", "/api/internal/activity-summary", {
+      query: { ...(start ? { start } : {}), ...(end ? { end } : {}) },
     });
-
-    if (!res.ok) {
-      const data = (await res.json().catch(() => ({}))) as {
-        message?: string;
-        error?: string;
-      };
-
-      throw new Error(
-        data.message || data.error || `Guild SSE HTTP ${res.status}`,
-      );
-    }
-
-    if (!res.body) {
-      throw new Error("Guild SSE response body is empty");
-    }
-
-    onOpen?.();
-
-    const stream = res.body
-      .pipeThrough(new TextDecoderStream())
-      .pipeThrough(new EventSourceParserStream());
-
-    for await (const frame of stream) {
-      yield {
-        ...(frame.id === undefined ? {} : { id: frame.id }),
-        event: frame.event || "message",
-        data: frame.data,
-      };
-    }
   }
 
-  #serviceGet<T>(
+  async #nodeRequest(
+    method: string,
     path: string,
-    query?: Record<string, string | number | boolean>,
-  ): Promise<T> {
-    return this.#fetchJson<T>("GET", path, { query });
+    actorSubject: string,
+    body?: unknown,
+  ): Promise<GuildNodeDetail & { url: string }> {
+    const detail = await this.#request<GuildNodeDetail>(
+      method,
+      path,
+      actorSubject,
+      body,
+    );
+
+    if (method !== "GET") {
+      this.#nodeListCache.clear();
+    }
+
+    return { ...detail, url: this.nodeUrl(detail.id) };
   }
 
   #request<T>(
@@ -518,14 +473,6 @@ export class GuildInternalClient {
       headers: { "X-Act-As-Subject": actorSubject },
       body,
     });
-  }
-
-  public assertEnabled(): void {
-    if (!this.enabled) {
-      throw new Error(
-        "Guild 内部服务接口未配置（BERRY_GUILD_API_URL / BERRY_GUILD_INTERNAL_TOKEN）",
-      );
-    }
   }
 
   async #fetchJson<T>(

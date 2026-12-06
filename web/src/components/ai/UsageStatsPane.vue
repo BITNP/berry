@@ -19,10 +19,7 @@ interface UsageBucket {
   avgDurationMs: number;
 }
 
-const props = defineProps<{
-  paused?: boolean;
-}>();
-
+const props = defineProps<{ paused?: boolean }>();
 const message = useMessage();
 const loading = ref(false);
 const buckets = ref<UsageBucket[]>([]);
@@ -76,6 +73,19 @@ onMounted(() => {
   void refresh();
 });
 
+const numCol = (
+  title: string,
+  key: keyof UsageBucket,
+  width: number,
+  fmt: (row: UsageBucket) => string,
+) => ({
+  title,
+  key,
+  width,
+  align: "right" as const,
+  render: (row: UsageBucket) => h("span", { class: "tabular" }, fmt(row)),
+});
+
 const columns: DataTableColumns<UsageBucket> = [
   { title: "日期", key: "day", width: 96 },
   {
@@ -87,7 +97,7 @@ const columns: DataTableColumns<UsageBucket> = [
 
       return h(
         NTag,
-        { size: "small", type: meta.type, style: "max-width: 100%;" },
+        { size: "small", type: meta.type },
         { default: () => meta.label },
       );
     },
@@ -99,45 +109,15 @@ const columns: DataTableColumns<UsageBucket> = [
     ellipsis: { tooltip: true },
     render: (row) => h("span", { class: "mono" }, row.model),
   },
-  {
-    title: "次数",
-    key: "calls",
-    width: 64,
-    align: "right",
-    render: (row) => h("span", { class: "tabular" }, String(row.calls)),
-  },
-  {
-    title: "输入",
-    key: "inputTokens",
-    width: 92,
-    align: "right",
-    render: (row) =>
-      h("span", { class: "tabular" }, row.inputTokens.toLocaleString()),
-  },
-  {
-    title: "缓存命中",
-    key: "cachedInputTokens",
-    width: 92,
-    align: "right",
-    render: (row) =>
-      h("span", { class: "tabular" }, row.cachedInputTokens.toLocaleString()),
-  },
-  {
-    title: "输出",
-    key: "outputTokens",
-    width: 92,
-    align: "right",
-    render: (row) =>
-      h("span", { class: "tabular" }, row.outputTokens.toLocaleString()),
-  },
-  {
-    title: "均耗时",
-    key: "avgDurationMs",
-    width: 82,
-    align: "right",
-    render: (row) =>
-      h("span", { class: "tabular" }, formatDurationHuman(row.avgDurationMs)),
-  },
+  numCol("次数", "calls", 64, (r) => String(r.calls)),
+  numCol("输入", "inputTokens", 92, (r) => r.inputTokens.toLocaleString()),
+  numCol("缓存命中", "cachedInputTokens", 92, (r) =>
+    r.cachedInputTokens.toLocaleString(),
+  ),
+  numCol("输出", "outputTokens", 92, (r) => r.outputTokens.toLocaleString()),
+  numCol("均耗时", "avgDurationMs", 82, (r) =>
+    formatDurationHuman(r.avgDurationMs),
+  ),
 ];
 
 defineExpose({ refresh, loading });

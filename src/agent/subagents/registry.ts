@@ -4,22 +4,29 @@ import { Type } from "typebox";
 
 import { resolveThinkingEffort } from "../../config/settings.ts";
 import { resolveAccessRole } from "../../identity/permissions.ts";
+import { chatHistoryTool } from "../../tools/chat.ts";
 import { defineTool, defineToolProvider } from "../../tools/define.ts";
+import { inspectMediaTool } from "../../tools/media.ts";
 import { resolveTools } from "../../tools/registry.ts";
 import type {
   AgentServices,
   ToolContext,
+  ToolEntry,
   ToolProvider,
 } from "../../tools/types.ts";
 import type { JobPayloads } from "../../types.ts";
 import { parseChatKey } from "../../utils/chat-key.ts";
 import { Logger } from "../../utils/logger.ts";
 import { errorMessage } from "../../utils/time.ts";
+import type { ThinkingEffort } from "../loop.ts";
 import { runChatToolLoop } from "../loop.ts";
 import { ModelIds } from "../model-ids.ts";
-import type { SubagentDefinition, SubagentResult } from "./types.ts";
 
-const subagentOutputSchema = Type.Object(
+export const ASYNC_SUBAGENT_MAX_DURATION_MS = 180_000;
+
+const OUTPUT_SUFFIX =
+  '完成检索或整理后，最终只输出一个 JSON 对象：{"brief":"准确清晰的结论（覆盖关键事实即可）","references":["可选引用来源、URL或m_*句柄"]}';
+const taskOutputSchema = Type.Object(
   {
     brief: Type.String({ minLength: 1, maxLength: 16_000 }),
     references: Type.Optional(Type.Array(Type.String())),
@@ -27,43 +34,62 @@ const subagentOutputSchema = Type.Object(
   { additionalProperties: false },
 );
 
-const DEFAULT_SUBAGENT_MAX_ROUNDS = 10;
-const DEFAULT_SUBAGENT_MAX_DURATION_MS = 60_000;
+export interface SubagentResult {
+  brief: string;
+  references: string[];
+  mutated: boolean;
+}
 
-export const ASYNC_SUBAGENT_MAX_DURATION_MS = 180_000;
+export interface SubagentDefinition {
+  readonly kind: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly describeCapability: (services: AgentServices) => string;
+  readonly systemPrompt: string | ((ctx: ToolContext) => string);
+  readonly tools: readonly ToolEntry[];
+  readonly maxRounds?: number;
+  readonly maxDurationMs?: number;
+  readonly thinkingEffort?: ThinkingEffort;
+  readonly available?: (services: AgentServices) => boolean;
+  readonly checkAvailability?: (ctx: ToolContext) => string | null;
+}
 
-const MAX_FORK_HISTORY_MESSAGES = 30;
-const SUBAGENT_OUTPUT_SUFFIX =
-  '完成检索或操作后，最终只输出一个 JSON 对象：{"brief":"准确清晰的结论（完整覆盖关键事实即可，避免照搬大段原始日志）","references":["可选引用来源、节点URL或m_*句柄"]}';
+export const chatAnalystDefinition: SubagentDefinition = {
+  kind: "chat_analyst",
+  title: "聊天记录分析",
+  summary: "深度跨群/长跨度聊天记录检索、向前翻页回溯及讨论摘要",
+  describeCapability: () =>
+    "后台/隔离执行深度聊天检索与摘要（支持多日/跨群历史回溯及媒体展开），返回精炼结论与 m_* 引用。",
+  systemPrompt:
+    "你是隔离运行的聊天记录检索与摘要助手。可用 chat_history 列出/搜索/读窗口/向前拉取更早记录，用 inspect_media 展开图片语音。跨群检索仅限管理员，遇权限拒绝直接汇报。只返回精炼结论与关键 m_* 引用。",
+  tools: [chatHistoryTool, inspectMediaTool],
+  maxRounds: 8,
+};
 
 export class SubagentRegistry {
-  #definitions = new Map<string, SubagentDefinition>();
+  #defs = new Map<string, SubagentDefinition>();
   #logger = new Logger("subagent");
 
   public register(...definitions: SubagentDefinition[]): this {
     for (const def of definitions) {
       const kind = def.kind.trim();
 
-      if (!kind) {
-        throw new Error("Subagent kind must be non-empty");
+      if (!kind || this.#defs.has(kind)) {
+        throw new Error(`Invalid or duplicate subagent kind: ${kind}`);
       }
 
-      if (this.#definitions.has(kind)) {
-        throw new Error(`Duplicate subagent registration: ${kind}`);
-      }
-
-      this.#definitions.set(kind, def);
+      this.#defs.set(kind, def);
     }
 
     return this;
   }
 
   public get(kind: string): SubagentDefinition | undefined {
-    return this.#definitions.get(kind);
+    return this.#defs.get(kind);
   }
 
   public list(): SubagentDefinition[] {
-    return [...this.#definitions.values()];
+    return [...this.#defs.values()];
   }
 
   public async run(
@@ -72,7 +98,7 @@ export class SubagentRegistry {
     ctx: ToolContext,
     options?: { fork?: boolean; maxDurationMs?: number },
   ): Promise<SubagentResult> {
-    const resolved = this.#resolveAvailable(kind, ctx);
+    const resolved = this.#resolve(kind, ctx);
 
     if ("blocked" in resolved) {
       return resolved.blocked;
@@ -80,62 +106,35 @@ export class SubagentRegistry {
 
     const { def } = resolved;
     const settings = ctx.services.getSettings();
-    const tools = resolveTools(def.tools, ctx);
-    const rolePrompt =
+    const prompt =
       typeof def.systemPrompt === "function"
         ? def.systemPrompt(ctx)
         : def.systemPrompt;
-    const thinkingEffort = resolveThinkingEffort(
-      settings,
-      `subagent:${def.kind}`,
-      def.thinkingEffort,
-    );
-    const forkedHistory =
-      options?.fork && ctx.getForkHistory
-        ? trimForkHistory(ctx.getForkHistory(), MAX_FORK_HISTORY_MESSAGES)
-        : [];
-    const forked = forkedHistory.length > 0;
-
-    const result = await runChatToolLoop({
+    const res = await runChatToolLoop({
       purpose: `subagent:${def.kind}`,
       chatKey: ctx.actor.chatKey,
       jobId: ctx.trace?.jobId ?? null,
       messageIds: ctx.trace?.messageIds,
       settings,
       store: ctx.services.store,
-      systemPrompt: `${rolePrompt}\n${SUBAGENT_OUTPUT_SUFFIX}`,
-      history: forkedHistory,
-      userContent: JSON.stringify(
-        forked ? { task, forkedFromMain: true } : { task },
+      systemPrompt: `${prompt}\n${OUTPUT_SUFFIX}`,
+      history: [],
+      userContent: JSON.stringify({ task }),
+      tools: resolveTools(def.tools, ctx),
+      maxRounds: def.maxRounds ?? 8,
+      maxDurationMs: options?.maxDurationMs ?? def.maxDurationMs ?? 60_000,
+      outputSchema: taskOutputSchema,
+      thinkingEffort: resolveThinkingEffort(
+        settings,
+        `subagent:${def.kind}`,
+        def.thinkingEffort,
       ),
-      tools,
-      maxRounds: def.maxRounds ?? DEFAULT_SUBAGENT_MAX_ROUNDS,
-      maxDurationMs:
-        options?.maxDurationMs ??
-        def.maxDurationMs ??
-        DEFAULT_SUBAGENT_MAX_DURATION_MS,
-      outputSchema: subagentOutputSchema,
-      thinkingEffort,
     });
 
-    const sidecarId = `sc_${randomUUID().slice(0, 8)}`;
-
-    await ctx.services.store.conversations.appendSidecar(
-      sidecarId,
-      {
-        chatKey: ctx.actor.chatKey,
-        kind: def.kind,
-        task,
-        forked,
-      },
-      result.turnMessages,
-    );
-
     return {
-      brief: result.structured.brief,
-      references: result.structured.references ?? [],
-      mutated: result.mutated,
-      sidecarId,
+      brief: res.structured.brief,
+      references: res.structured.references ?? [],
+      mutated: res.mutated,
     };
   }
 
@@ -146,68 +145,63 @@ export class SubagentRegistry {
   ): Promise<void> {
     const { store, directory } = services;
     const settings = services.getSettings();
-    const [allChats, recentSenders, identityUser] = await Promise.all([
+    const [allChats, recentSenders, identity] = await Promise.all([
       store.chats.list(),
-      store.messages.recentSenderIds(500),
+      store.messages.recentSenderIds(200),
       payload.senderId
         ? directory.byQQ(payload.senderId).catch(() => null)
         : Promise.resolve(null),
     ]);
-    const ids = new ModelIds().seedChats(allChats).seedUsers(recentSenders);
-    const role = resolveAccessRole({
-      userId: payload.senderId,
-      adminQQs: settings.policy.adminQQs,
-      permissions: identityUser?.permissions,
-    });
-    const toolContext: ToolContext = {
+    const kind = this.#defs.has(payload.kind)
+      ? payload.kind
+      : (this.#defs.keys().next().value ?? payload.kind);
+    const ctx: ToolContext = {
       services,
       actor: {
         chatKey: payload.chatKey,
         senderQQ: payload.senderId,
-        actorSubject: identityUser?.subject ?? null,
-        actorName: identityUser?.name ?? payload.senderName,
-        role,
+        actorSubject: identity?.subject ?? null,
+        actorName: identity?.name ?? payload.senderName,
+        role: resolveAccessRole({
+          userId: payload.senderId,
+          adminQQs: settings.policy.adminQQs,
+          permissions: identity?.permissions,
+        }),
         triggerMessageId: payload.triggerMessageId,
       },
-      ids,
-      ...(payload.forkHistory?.length
-        ? { getForkHistory: () => payload.forkHistory! }
-        : {}),
+      ids: new ModelIds().seedChats(allChats).seedUsers(recentSenders),
       trace: {
         jobId: options?.jobId ?? null,
         messageIds: payload.triggerMessageId ? [payload.triggerMessageId] : [],
       },
     };
-
-    let resultEnvelope: Record<string, unknown>;
+    let envelope: Record<string, unknown>;
 
     try {
-      const result = await this.run(payload.kind, payload.task, toolContext, {
-        fork: payload.fork,
+      const r = await this.run(kind, payload.task, ctx, {
         maxDurationMs: ASYNC_SUBAGENT_MAX_DURATION_MS,
       });
 
-      resultEnvelope = {
+      envelope = {
         ok: true,
         kind: payload.kind,
         task: payload.task,
-        brief: result.brief,
-        references: result.references,
-        ...(result.sidecarId ? { sidecarId: result.sidecarId } : {}),
+        brief: r.brief,
+        references: r.references,
       };
     } catch (error) {
-      const message = errorMessage(error);
+      const msg = errorMessage(error);
 
-      this.#logger.warn("Background subagent failed", {
+      this.#logger.warn("Background task failed", {
         kind: payload.kind,
         chatKey: payload.chatKey,
-        error: message,
+        error: msg,
       });
-      resultEnvelope = {
+      envelope = {
         ok: false,
         kind: payload.kind,
         task: payload.task,
-        error: message,
+        error: msg,
       };
     }
 
@@ -221,82 +215,65 @@ export class SubagentRegistry {
         : [],
       senderId: payload.senderId ?? undefined,
       senderName: payload.senderName ?? undefined,
-      content: `后台子代理 ${payload.kind} 已执行完毕，请结合以下结果直接回复原发言人（不要重复派发同一任务）：\n${JSON.stringify(resultEnvelope)}`,
+      content: `后台任务 ${payload.kind} 已执行完毕，请结合以下结果直接回复原发言人（不要重复派发同一任务）：\n${JSON.stringify(envelope)}`,
     });
     services.wakeWorker?.();
   }
 
   public describeCapabilities(services: AgentServices): string[] {
-    const defs = this.#availableDefs(services);
+    const defs = this.#available(services);
 
-    if (defs.length === 0) {
-      return [];
-    }
-
-    return [
-      "- delegate_subagent(kind, task, fork?, background?): 委派子代理执行多步检索或外部操作并返回 brief + sidecarId（传 fork=true 可从主上下文当前视图直接派生；预计耗时较长的重度检索/跨多群或大跨度历史分析可传 background=true 放到后台异步执行，主对话先简短告知对方稍等并立刻释放通道，后台完成后自动回传结论）：",
-      ...defs.map(
-        (def) => `  * ${def.kind}: ${def.describeCapability(services)}`,
-      ),
-    ];
+    return defs.length === 0
+      ? []
+      : [
+          "- delegate_subagent(kind, task, background?): 仅用于耗时长的大跨度/跨群深度检索（优先传 background=true 放后台异步执行释放通道）：",
+          ...defs.map(
+            (d) => `  * ${d.kind}: ${d.describeCapability(services)}`,
+          ),
+        ];
   }
 
   public asDelegateToolProvider(): ToolProvider {
     return defineToolProvider({
       id: "delegate_subagent",
-      describe: (services) => this.describeCapabilities(services),
+      describe: (s) => this.describeCapabilities(s),
       resolve: (ctx) => {
-        const defs = this.#availableDefs(ctx.services);
+        const defs = this.#available(ctx.services);
 
         if (defs.length === 0) {
           return [];
         }
 
-        const kindSummary = defs
-          .map((def) => `${def.kind}（${def.summary}）`)
-          .join("、");
-
-        const delegateTool = defineTool({
+        const tool = defineTool({
           name: "delegate_subagent",
-          description: `委派任务子代理完成多步检索或外部操作，执行轨迹存入独立 Sidecar Tape，只把精炼结论及 sidecarId 返回主上下文。当任务依赖主对话已有上下文时可传 fork=true；预计耗时较长的深度历史检索或大批量分析可传 background=true 转后台异步执行，主线先回复“我去查一下”后不阻塞当前会话，完成后自动回传结果。kind 可选：${kindSummary}。`,
+          description: `委派后台/隔离深度检索任务（常规查询请直接调主工具）。耗时长请传 background=true。kind 可选：${defs.map((d) => `${d.kind}（${d.summary}）`).join("、")}。`,
           parameters: Type.Object(
             {
-              kind: Type.String({ enum: defs.map((def) => def.kind) }),
+              kind: Type.String({ enum: defs.map((d) => d.kind) }),
               task: Type.String({ minLength: 1 }),
-              fork: Type.Optional(Type.Boolean()),
               background: Type.Optional(Type.Boolean()),
             },
             { additionalProperties: false },
           ),
           execute: async (args, runCtx) => {
             if (!args.background) {
-              return this.run(args.kind, args.task, runCtx, {
-                fork: args.fork,
-              });
+              return this.run(args.kind, args.task, runCtx);
             }
 
-            const resolved = this.#resolveAvailable(args.kind, runCtx);
+            const resolved = this.#resolve(args.kind, runCtx);
 
             if ("blocked" in resolved) {
               return resolved.blocked;
             }
 
-            const { def } = resolved;
             const parsed = parseChatKey(runCtx.actor.chatKey);
-            const forkHistory =
-              args.fork && runCtx.getForkHistory
-                ? trimForkHistory(
-                    runCtx.getForkHistory(),
-                    MAX_FORK_HISTORY_MESSAGES,
-                  )
-                : undefined;
 
             await runCtx.services.store.jobs.enqueue(
               "subagent_task",
-              `subagent:${def.kind}:${runCtx.actor.chatKey}:${Date.now()}:${randomUUID().slice(0, 6)}`,
+              `subagent:${resolved.def.kind}:${runCtx.actor.chatKey}:${Date.now()}:${randomUUID().slice(0, 6)}`,
               runCtx.actor.chatKey,
               {
-                kind: def.kind,
+                kind: resolved.def.kind,
                 task: args.task,
                 chatKey: runCtx.actor.chatKey,
                 chatKind: parsed.kind,
@@ -304,8 +281,7 @@ export class SubagentRegistry {
                 senderId: runCtx.actor.senderQQ,
                 senderName: runCtx.actor.actorName,
                 triggerMessageId: runCtx.actor.triggerMessageId ?? null,
-                fork: Boolean(args.fork),
-                ...(forkHistory?.length ? { forkHistory } : {}),
+                fork: false,
               },
             );
             runCtx.services.wakeWorker?.();
@@ -313,76 +289,41 @@ export class SubagentRegistry {
             return {
               queued: true,
               background: true,
-              kind: def.kind,
+              kind: resolved.def.kind,
               brief:
-                "已在后台启动该子代理任务，完成后会自动把结论回传给你。请先用一句简短自然的话告诉对方正在查询/整理，随后结束本轮回复以释放对话通道。",
+                "已在后台启动检索任务，完成后自动回传结论。请先简短告知对方正在查询并结束本轮回复。",
               references: [],
               mutated: false,
             };
           },
         });
 
-        return [delegateTool.bind(ctx)];
+        return [tool.bind(ctx)];
       },
     });
   }
 
-  #resolveAvailable(
+  #resolve(
     kind: string,
     ctx: ToolContext,
   ): { def: SubagentDefinition } | { blocked: SubagentResult } {
-    const def = this.#definitions.get(kind);
+    const def = this.#defs.get(kind);
 
     if (!def) {
       throw new Error(`Unknown subagent kind: ${kind}`);
     }
 
-    if (def.available && !def.available(ctx.services)) {
-      return {
-        blocked: {
-          brief: `${def.title}当前未启用或未配置。`,
-          references: [],
-          mutated: false,
-        },
-      };
-    }
+    const reason =
+      def.available && !def.available(ctx.services)
+        ? `${def.title}当前未启用或未配置。`
+        : def.checkAvailability?.(ctx);
 
-    const blockedBrief = def.checkAvailability?.(ctx);
-
-    if (blockedBrief) {
-      return {
-        blocked: {
-          brief: blockedBrief,
-          references: [],
-          mutated: false,
-        },
-      };
-    }
-
-    return { def };
+    return reason
+      ? { blocked: { brief: reason, references: [], mutated: false } }
+      : { def };
   }
 
-  #availableDefs(services: AgentServices): SubagentDefinition[] {
-    return this.list().filter(
-      (def) => !def.available || def.available(services),
-    );
+  #available(services: AgentServices): SubagentDefinition[] {
+    return this.list().filter((d) => !d.available || d.available(services));
   }
-}
-
-function trimForkHistory<T extends { role: string }>(
-  history: T[],
-  maxMessages: number,
-): T[] {
-  if (history.length <= maxMessages) {
-    return history;
-  }
-
-  let start = history.length - maxMessages;
-
-  // Never start a forked slice on a dangling `tool` or `assistant` turn; advance to the next `user` turn.
-  while (start < history.length && history[start]!.role !== "user") {
-    start++;
-  }
-
-  return start < history.length ? history.slice(start) : [];
 }

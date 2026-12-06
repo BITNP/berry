@@ -1,16 +1,11 @@
-import { setTimeout as delay } from "node:timers/promises";
-
-import { EventSourceParserStream } from "eventsource-parser/stream";
-import { ofetch } from "ofetch";
-
 import type { EnvConfig } from "../config/env.ts";
 import type { RuntimeSettings } from "../config/settings.ts";
 import type { MessageGatewayClient } from "../gateway/client.ts";
+import { notifySubjectByQQ } from "../gateway/client.ts";
 import type { IdentityDirectory } from "../identity/keycloak.ts";
 import type { Store } from "../store/index.ts";
-import { makeChatKey } from "../utils/chat-key.ts";
 import { Logger } from "../utils/logger.ts";
-import { errorMessage } from "../utils/time.ts";
+import { runSseLoop } from "../utils/sse.ts";
 import type { BunkoClient } from "./client.ts";
 
 const EVENT_CURSOR = "bunko_mention_event_cursor";
@@ -69,7 +64,89 @@ export class BunkoMentionNotifications {
     const controller = new AbortController();
 
     this.#controller = controller;
-    this.#running = this.#run(controller.signal);
+    let after = 0;
+
+    this.#running = runSseLoop({
+      name: "Bunko",
+      logger: this.#logger,
+      signal: controller.signal,
+      buildRequest: async () => {
+        const saved = await this.#store.cursors.get(EVENT_CURSOR);
+
+        after = saved ? Number(saved) : 0;
+
+        return {
+          url: `${this.#apiUrl}/api/v1/internal/mention-notifications/stream`,
+          query: { after },
+          headers: {
+            "Authorization": `Bearer ${this.#token}`,
+            "Last-Event-ID": String(after),
+          },
+        };
+      },
+      onEvent: async (frame) => {
+        if (frame.event !== "mention.requested") {
+          return;
+        }
+
+        let event: MentionEvent;
+
+        try {
+          event = JSON.parse(frame.data) as MentionEvent;
+        } catch {
+          this.#logger.warn("Ignored malformed Bunko SSE event", {
+            event: frame.event,
+          });
+
+          return;
+        }
+
+        if (event.id <= after) {
+          return;
+        }
+
+        const url = this.#bunko.docUrl(event.documentId);
+        const sender = event.senderName.trim() || "有成员";
+        const text = `${sender} 在《${event.documentTitle}》中提及了你。\n${url}`;
+        const outcome = await notifySubjectByQQ({
+          directory: this.#directory,
+          gateway: this.#gateway,
+          subject: event.recipientSubject,
+          text,
+          botQQ: this.#getSettings().bot.botQQ,
+        });
+
+        if (outcome.status === "skipped_no_qq") {
+          this.#logger.info(
+            "Skipped Bunko mention notification: no QQ binding",
+            {
+              notificationId: event.notificationId,
+              subject: event.recipientSubject,
+            },
+          );
+        } else if (
+          outcome.status === "failed" ||
+          outcome.status === "indeterminate"
+        ) {
+          this.#logger.warn(
+            "Deferred Bunko mention notification after delivery failure",
+            {
+              notificationId: event.notificationId,
+              subject: event.recipientSubject,
+              outcome: outcome.status,
+              error: outcome.error,
+            },
+          );
+
+          throw new Error(
+            `Bunko mention notification #${event.id} ${outcome.status}: ${outcome.error}`,
+          );
+        }
+
+        await this.#store.cursors.set(EVENT_CURSOR, String(event.id));
+        after = event.id;
+      },
+    });
   }
 
   public async stop(): Promise<void> {
@@ -77,118 +154,5 @@ export class BunkoMentionNotifications {
     await this.#running;
     this.#controller = null;
     this.#running = null;
-  }
-
-  async #run(signal: AbortSignal): Promise<void> {
-    let backoffMs = 2000;
-
-    while (!signal.aborted) {
-      const openedAt = Date.now();
-      let streamError: unknown = null;
-
-      try {
-        await this.#consume(signal);
-      } catch (error) {
-        streamError = error;
-      }
-
-      if (signal.aborted) {
-        break;
-      }
-
-      if (Date.now() - openedAt > 60_000) {
-        backoffMs = 2000;
-      }
-
-      this.#logger.warn("Bunko SSE stream disconnected", {
-        ...(streamError ? { error: errorMessage(streamError) } : {}),
-        retryInMs: backoffMs,
-      });
-
-      await delay(backoffMs, undefined, { signal, ref: false }).catch(
-        () => undefined,
-      );
-      backoffMs = Math.min(backoffMs * 2, 60_000);
-    }
-  }
-
-  async #consume(signal: AbortSignal): Promise<void> {
-    const saved = await this.#store.cursors.get(EVENT_CURSOR);
-    let after = saved ? Number(saved) : 0;
-    const response = await ofetch.raw(
-      `${this.#apiUrl}/api/v1/internal/mention-notifications/stream`,
-      {
-        query: { after },
-        headers: {
-          "Authorization": `Bearer ${this.#token}`,
-          "Accept": "text/event-stream",
-          "Last-Event-ID": String(after),
-        },
-        responseType: "stream",
-        retry: 0,
-        signal,
-      },
-    );
-
-    if (!response.body) {
-      throw new Error("Bunko SSE response body is empty");
-    }
-
-    const stream = response.body
-      .pipeThrough(new TextDecoderStream())
-      .pipeThrough(new EventSourceParserStream());
-
-    for await (const frame of stream) {
-      if (signal.aborted) {
-        break;
-      }
-
-      if (frame.event !== "mention.requested") {
-        continue;
-      }
-
-      let event: MentionEvent;
-
-      try {
-        event = JSON.parse(frame.data) as MentionEvent;
-      } catch {
-        this.#logger.warn("Ignored malformed Bunko SSE event", {
-          event: frame.event,
-        });
-
-        continue;
-      }
-
-      if (event.id <= after) {
-        continue;
-      }
-
-      await this.#notify(event);
-      await this.#store.cursors.set(EVENT_CURSOR, String(event.id));
-      after = event.id;
-    }
-  }
-
-  async #notify(event: MentionEvent): Promise<void> {
-    const user = await this.#directory.bySubject(event.recipientSubject);
-
-    if (!user?.qq) {
-      this.#logger.info("Skipped Bunko mention notification: no QQ binding", {
-        notificationId: event.notificationId,
-        subject: event.recipientSubject,
-      });
-
-      return;
-    }
-
-    const url = this.#bunko.docUrl(event.documentId);
-    const sender = event.senderName.trim() || "有成员";
-    const text = `${sender} 在《${event.documentTitle}》中提及了你。\n${url}`;
-
-    await this.#gateway.dispatchUnit(
-      makeChatKey("private", user.qq),
-      { kind: "qq_reply", text },
-      this.#getSettings().bot.botQQ,
-    );
   }
 }

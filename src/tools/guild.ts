@@ -6,28 +6,32 @@ import type { DirectoryUser } from "../identity/keycloak.ts";
 import type { GuildAuditAction } from "../types.ts";
 import { errorMessage } from "../utils/time.ts";
 import { defineTool } from "./define.ts";
-import type { Tool, ToolContext } from "./types.ts";
+import type { ToolContext } from "./types.ts";
 
-const formatDirectoryMember = (user: DirectoryUser, ids: ModelIds) => ({
-  subject: user.subject,
-  name: user.name,
-  username: user.username,
-  qqBound: Boolean(user.qq),
-  userRef: user.qq ? ids.userRef(user.qq) : null,
-  admitted: user.permissions.admitted,
-  manager: user.permissions.manager,
-  systemAdmin: user.permissions.systemAdmin,
-  departments: user.permissions.accessDepartments.map((d) =>
+const formatMember = (u: DirectoryUser, ids: ModelIds) => ({
+  subject: u.subject,
+  name: u.name,
+  username: u.username,
+  qqBound: Boolean(u.qq),
+  userRef: u.qq ? ids.userRef(u.qq) : null,
+  admitted: u.permissions.admitted,
+  manager: u.permissions.manager,
+  systemAdmin: u.permissions.systemAdmin,
+  departments: u.permissions.accessDepartments.map((d) => departmentLabel(d)),
+  managedDepartments: u.permissions.managedDepartments.map((d) =>
     departmentLabel(d),
   ),
-  managedDepartments: user.permissions.managedDepartments.map((d) =>
-    departmentLabel(d),
-  ),
-  ...(user.groups.length > 0 ? { groups: user.groups } : {}),
-  positions: user.permissions.positions.map((p) => p.label),
+  ...(u.groups.length > 0 ? { groups: u.groups } : {}),
+  positions: u.permissions.positions.map((p) => p.label),
 });
 
-function requireActorSubject(ctx: ToolContext): string {
+function requireSubject(ctx: ToolContext): string {
+  if (ctx.actor.multiSpeaker) {
+    throw new Error(
+      "当前批次包含多位发言人，无法合并代理操作公会看板；请单独发一条消息",
+    );
+  }
+
   if (!ctx.actor.actorSubject) {
     throw new Error(
       "当前发言人尚未在网协通行证绑定 QQ 号，无法代理查询或操作公会看板",
@@ -37,7 +41,7 @@ function requireActorSubject(ctx: ToolContext): string {
   return ctx.actor.actorSubject;
 }
 
-async function auditGuildMutation<
+async function auditWrite<
   R extends { id?: number; title?: string; url?: string },
 >(
   ctx: ToolContext,
@@ -45,42 +49,35 @@ async function auditGuildMutation<
   fallbackNodeId: number | null,
   fallbackTitle: string,
   requestPayload: unknown,
-  fn: (actorSubject: string) => Promise<R>,
-  summarizeResponse: (result: R) => unknown = (result) => ({
-    id: result.id,
-    url: result.url,
-  }),
+  fn: (subject: string) => Promise<R>,
+  summarize: (r: R) => unknown = (r) => ({ id: r.id, url: r.url }),
 ): Promise<R> {
-  const actorSubject = requireActorSubject(ctx);
-  const { store } = ctx.services;
-  const { actor } = ctx;
+  const actorSubject = requireSubject(ctx);
+  const base = {
+    chatKey: ctx.actor.chatKey,
+    qqUserId: ctx.actor.senderQQ ?? "",
+    actorSubject,
+    actorName: ctx.actor.actorName ?? actorSubject,
+    action,
+    requestJson: JSON.stringify(requestPayload),
+  };
 
   try {
-    const result = await fn(actorSubject);
+    const res = await fn(actorSubject);
 
-    await store.guildAudit.record({
-      chatKey: actor.chatKey,
-      qqUserId: actor.senderQQ ?? "",
-      actorSubject,
-      actorName: actor.actorName ?? actorSubject,
-      action,
-      nodeId: fallbackNodeId ?? result.id ?? null,
-      targetTitle: result.title ?? fallbackTitle,
-      requestJson: JSON.stringify(requestPayload),
-      responseJson: JSON.stringify(summarizeResponse(result)),
+    await ctx.services.store.guildAudit.record({
+      ...base,
+      nodeId: fallbackNodeId ?? res.id ?? null,
+      targetTitle: res.title ?? fallbackTitle,
+      responseJson: JSON.stringify(summarize(res)),
     });
 
-    return result;
+    return res;
   } catch (error) {
-    await store.guildAudit.record({
-      chatKey: actor.chatKey,
-      qqUserId: actor.senderQQ ?? "",
-      actorSubject,
-      actorName: actor.actorName ?? actorSubject,
-      action,
+    await ctx.services.store.guildAudit.record({
+      ...base,
       nodeId: fallbackNodeId,
       targetTitle: fallbackTitle,
-      requestJson: JSON.stringify(requestPayload),
       responseJson: "{}",
       error: errorMessage(error),
     });
@@ -89,280 +86,226 @@ async function auditGuildMutation<
   }
 }
 
-export const guildResolveMemberTool = defineTool({
-  name: "guild_resolve_member",
+export const guildReadTool = defineTool({
+  name: "guild_read",
   description:
-    "实时通过姓名、用户名、QQ 号或 u_* 句柄查找网协 Keycloak 成员，返回 subject、姓名、准入状态、所属部门、组织分组、职务及对应的 u_* 句柄。",
+    "查询网协 Keycloak 成员或公会看板：action=resolve_member（按姓名/QQ/u_* 查成员与职务）、list_tree（一次拉完整节点树）、search（关键词搜节点）、get_node（单节点详情）、progress（进展评论与变更）。",
+  available: (s) => s.guild.enabled || s.directory.enabled,
   parameters: Type.Object(
     {
+      action: Type.Union([
+        Type.Literal("resolve_member"),
+        Type.Literal("list_tree"),
+        Type.Literal("search"),
+        Type.Literal("get_node"),
+        Type.Literal("progress"),
+      ]),
       query: Type.Optional(Type.String()),
       userRef: Type.Optional(Type.String()),
-    },
-    { additionalProperties: false },
-  ),
-  execute: async (args, ctx) => {
-    const { directory } = ctx.services;
-
-    if (!directory.enabled) {
-      throw new Error("Keycloak Admin API 未配置，无法查询成员身份");
-    }
-
-    if (args.userRef) {
-      const user = await directory.byQQ(ctx.ids.resolveUser(args.userRef), {
-        fresh: true,
-      });
-
-      return {
-        matches: user ? [formatDirectoryMember(user, ctx.ids)] : [],
-      };
-    }
-
-    const matches = await directory.searchMembers((args.query ?? "").trim(), {
-      fresh: true,
-    });
-
-    return {
-      matches: matches.map((user) => formatDirectoryMember(user, ctx.ids)),
-    };
-  },
-});
-
-export const guildListTreeTool = defineTool({
-  name: "guild_list_tree",
-  description:
-    "一次拉取公会看板完整节点树（所有顶层大节点及其层级子节点、完成状态、截止时间、标签与链接）。查看全局结构或核对所有顶层节点时优先调用此工具。",
-  parameters: Type.Object(
-    {
+      fresh: Type.Optional(Type.Boolean()),
       rootId: Type.Optional(Type.Integer({ minimum: 1 })),
       maxDepth: Type.Optional(Type.Integer({ minimum: 1, maximum: 8 })),
-    },
-    { additionalProperties: false },
-  ),
-  execute: (args, ctx) =>
-    ctx.services.guild.listNodeTree(requireActorSubject(ctx), {
-      rootId: args.rootId,
-      maxDepth: args.maxDepth,
-    }),
-});
-
-export const guildSearchNodesTool = defineTool({
-  name: "guild_search_nodes",
-  description:
-    "按关键词检索公会看板节点（按标题、标签或 ID 匹配；留空 query 返回前 100 个节点）。查看全部顶层节点请优先使用 guild_list_tree。",
-  parameters: Type.Object(
-    {
-      query: Type.Optional(Type.String()),
+      nodeId: Type.Optional(Type.Integer({ minimum: 1 })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
     },
     { additionalProperties: false },
   ),
   execute: async (args, ctx) => {
-    const nodes = await ctx.services.guild.searchNodes(
-      requireActorSubject(ctx),
-      args.query ?? "",
-      args.limit ?? 100,
-    );
+    if (args.action === "resolve_member") {
+      if (!ctx.services.directory.enabled) {
+        throw new Error("Keycloak Admin API 未配置，无法查询成员身份");
+      }
 
-    return { count: nodes.length, nodes };
+      const opts = args.fresh ? { fresh: true } : undefined;
+
+      if (args.userRef) {
+        const u = await ctx.services.directory.byQQ(
+          ctx.ids.resolveUser(args.userRef),
+          opts,
+        );
+
+        return { matches: u ? [formatMember(u, ctx.ids)] : [] };
+      }
+
+      const matches = await ctx.services.directory.searchMembers(
+        (args.query ?? "").trim(),
+        opts,
+      );
+
+      return { matches: matches.map((u) => formatMember(u, ctx.ids)) };
+    }
+
+    if (!ctx.services.guild.enabled) {
+      throw new Error("公会看板 API 当前未配置");
+    }
+
+    const subject = requireSubject(ctx);
+    const { guild } = ctx.services;
+
+    if (args.action === "list_tree") {
+      return guild.listNodeTree(subject, {
+        rootId: args.rootId,
+        maxDepth: args.maxDepth,
+      });
+    }
+
+    if (args.action === "search") {
+      const nodes = await guild.searchNodes(
+        subject,
+        args.query ?? "",
+        args.limit ?? 100,
+      );
+
+      return { count: nodes.length, nodes };
+    }
+
+    if (!args.nodeId) {
+      throw new Error(`${args.action} 必须提供 nodeId`);
+    }
+
+    return args.action === "get_node"
+      ? guild.getNode(subject, args.nodeId)
+      : guild.listProgress(
+          subject,
+          args.nodeId,
+          Math.min(50, args.limit ?? 20),
+        );
   },
 });
 
-export const guildGetNodeTool = defineTool({
-  name: "guild_get_node",
-  description: "获取单个公会节点的详情、面包屑、负责人与子节点列表。",
-  parameters: Type.Object(
-    { nodeId: Type.Integer({ minimum: 1 }) },
-    { additionalProperties: false },
-  ),
-  execute: (args, ctx) =>
-    ctx.services.guild.getNode(requireActorSubject(ctx), args.nodeId),
-});
-
-export const guildNodeProgressTool = defineTool({
-  name: "guild_node_progress",
-  description: "读取公会节点最近的进展评论与描述变更。",
-  parameters: Type.Object(
-    {
-      nodeId: Type.Integer({ minimum: 1 }),
-      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
-    },
-    { additionalProperties: false },
-  ),
-  execute: (args, ctx) =>
-    ctx.services.guild.listProgress(
-      requireActorSubject(ctx),
-      args.nodeId,
-      args.limit ?? 20,
-    ),
-});
-
-export const guildCreateNodeTool = defineTool({
-  name: "guild_create_node",
+export const guildWriteTool = defineTool({
+  name: "guild_write",
   description:
-    "代表当前发言人在公会看板创建任务/项目节点。公会看板仅用于项目管理及任务拆解，周报、会议纪要、复盘及归档型文档请写入 Bunko 云文档（通过 bunko_operator），不要作为公会节点创建。创建前先通过 guild_list_tree 确认现有层级及父节点 ID 以及成员 subject。",
+    "以发言人 Keycloak 身份修改公会看板（仅用于项目/任务树）：action=create_node、update_node、move_node、replace_members（全量替换 leaders/members）、add_comment。",
+  available: (s) => s.guild.enabled,
   mutating: true,
   parameters: Type.Object(
     {
+      action: Type.Union([
+        Type.Literal("create_node"),
+        Type.Literal("update_node"),
+        Type.Literal("move_node"),
+        Type.Literal("replace_members"),
+        Type.Literal("add_comment"),
+      ]),
+      nodeId: Type.Optional(Type.Integer({ minimum: 1 })),
       parentId: Type.Optional(
         Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
       ),
-      title: Type.String({ minLength: 1, maxLength: 200 }),
+      title: Type.Optional(Type.String({ maxLength: 200 })),
       description: Type.Optional(Type.String()),
       dueAt: Type.Optional(Type.Union([Type.String(), Type.Null()])),
       tags: Type.Optional(Type.Array(Type.String())),
-      leaderSubjects: Type.Optional(Type.Array(Type.String())),
-      memberSubjects: Type.Optional(Type.Array(Type.String())),
+      completed: Type.Optional(Type.Boolean()),
+      leaderSubjects: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+      memberSubjects: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+      body: Type.Optional(Type.String({ minLength: 1, maxLength: 5000 })),
     },
     { additionalProperties: false },
   ),
   execute: (args, ctx) => {
-    const payload = {
-      parentId: args.parentId ?? null,
-      title: args.title.trim(),
-      description: args.description ?? "",
-      dueAt: args.dueAt ?? null,
-      tags: args.tags ?? [],
-      leaderSubjects: args.leaderSubjects ?? [],
-      memberSubjects: args.memberSubjects ?? [],
-    };
+    const { guild } = ctx.services;
 
-    return auditGuildMutation(
-      ctx,
-      "create_node",
-      null,
-      payload.title,
-      payload,
-      (actorSubject) => ctx.services.guild.createNode(actorSubject, payload),
-    );
-  },
-});
+    if (args.action === "create_node") {
+      const title = args.title?.trim() ?? "";
 
-export const guildUpdateNodeTool = defineTool({
-  name: "guild_update_node",
-  description: "更新公会节点的标题、描述、截止时间、标签或完成状态。",
-  mutating: true,
-  parameters: Type.Object(
-    {
-      nodeId: Type.Integer({ minimum: 1 }),
-      title: Type.String(),
-      description: Type.String(),
-      dueAt: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-      tags: Type.Optional(Type.Array(Type.String())),
-      completed: Type.Boolean(),
-    },
-    { additionalProperties: false },
-  ),
-  execute: (args, ctx) => {
-    const payload = {
-      title: args.title,
-      description: args.description,
-      dueAt: args.dueAt ?? null,
-      tags: args.tags ?? [],
-      completed: args.completed,
-    };
+      if (!title) {
+        throw new Error("create_node 必须提供非空 title");
+      }
 
-    return auditGuildMutation(
-      ctx,
-      "update_node",
-      args.nodeId,
-      payload.title,
-      payload,
-      (actorSubject) =>
-        ctx.services.guild.updateNode(actorSubject, args.nodeId, payload),
-    );
-  },
-});
+      const payload = {
+        parentId: args.parentId ?? null,
+        title,
+        description: args.description ?? "",
+        dueAt: args.dueAt ?? null,
+        tags: args.tags ?? [],
+        leaderSubjects: args.leaderSubjects ?? [],
+        memberSubjects: args.memberSubjects ?? [],
+      };
 
-export const guildMoveNodeTool = defineTool({
-  name: "guild_move_node",
-  description: "将公会节点及其子树移动到另一个父节点下，或传 null 移为根节点。",
-  mutating: true,
-  parameters: Type.Object(
-    {
-      nodeId: Type.Integer({ minimum: 1 }),
-      parentId: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
-    },
-    { additionalProperties: false },
-  ),
-  execute: (args, ctx) =>
-    auditGuildMutation(
-      ctx,
-      "move_node",
-      args.nodeId,
-      `#${args.nodeId}`,
-      { nodeId: args.nodeId, parentId: args.parentId },
-      (actorSubject) =>
-        ctx.services.guild.moveNode(actorSubject, args.nodeId, args.parentId),
-    ),
-});
+      return auditWrite(ctx, "create_node", null, title, payload, (s) =>
+        guild.createNode(s, payload),
+      );
+    }
 
-export const guildReplaceMembersTool = defineTool({
-  name: "guild_replace_members",
-  description:
-    "全量替换公会节点的直接负责人（leaders，至少 1 人）和直接成员（members，不能和 leaders 重叠）。调整前应先调用 guild_get_node 查看现有人员，避免误删需保留的成员。",
-  mutating: true,
-  parameters: Type.Object(
-    {
-      nodeId: Type.Integer({ minimum: 1 }),
-      leaders: Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
-      members: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
-    },
-    { additionalProperties: false },
-  ),
-  execute: (args, ctx) => {
-    const payload = {
-      leaders: args.leaders,
-      members: args.members ?? [],
-    };
+    if (!args.nodeId) {
+      throw new Error(`${args.action} 必须提供 nodeId`);
+    }
 
-    return auditGuildMutation(
-      ctx,
-      "replace_members",
-      args.nodeId,
-      `#${args.nodeId}`,
-      { nodeId: args.nodeId, ...payload },
-      (actorSubject) =>
-        ctx.services.guild.replaceMembers(actorSubject, args.nodeId, payload),
-    );
-  },
-});
+    const nodeId = args.nodeId;
 
-export const guildAddCommentTool = defineTool({
-  name: "guild_add_comment",
-  description: "在指定公会节点下发布一条进展评论。",
-  mutating: true,
-  parameters: Type.Object(
-    {
-      nodeId: Type.Integer({ minimum: 1 }),
-      body: Type.String({ minLength: 1, maxLength: 5000 }),
-    },
-    { additionalProperties: false },
-  ),
-  execute: (args, ctx) => {
-    const body = args.body.trim();
+    if (args.action === "update_node") {
+      if (args.title === undefined || args.completed === undefined) {
+        throw new Error("update_node 必须提供 title 与 completed");
+      }
 
-    return auditGuildMutation(
+      const payload = {
+        title: args.title,
+        description: args.description ?? "",
+        dueAt: args.dueAt ?? null,
+        tags: args.tags ?? [],
+        completed: args.completed,
+      };
+
+      return auditWrite(
+        ctx,
+        "update_node",
+        nodeId,
+        payload.title,
+        payload,
+        (s) => guild.updateNode(s, nodeId, payload),
+      );
+    }
+
+    if (args.action === "move_node") {
+      if (args.parentId === undefined) {
+        throw new Error("move_node 必须提供 parentId（可为 null）");
+      }
+
+      return auditWrite(
+        ctx,
+        "move_node",
+        nodeId,
+        `#${nodeId}`,
+        { nodeId, parentId: args.parentId },
+        (s) => guild.moveNode(s, nodeId, args.parentId!),
+      );
+    }
+
+    if (args.action === "replace_members") {
+      if (!args.leaderSubjects?.length) {
+        throw new Error("replace_members 必须提供至少 1 个 leaderSubjects");
+      }
+
+      const payload = {
+        leaders: args.leaderSubjects,
+        members: args.memberSubjects ?? [],
+      };
+
+      return auditWrite(
+        ctx,
+        "replace_members",
+        nodeId,
+        `#${nodeId}`,
+        { nodeId, ...payload },
+        (s) => guild.replaceMembers(s, nodeId, payload),
+      );
+    }
+
+    const body = args.body?.trim() ?? "";
+
+    if (!body) {
+      throw new Error("add_comment 必须提供非空 body");
+    }
+
+    return auditWrite(
       ctx,
       "create_comment",
-      args.nodeId,
-      `#${args.nodeId}`,
-      { nodeId: args.nodeId, body },
-      (actorSubject) =>
-        ctx.services.guild.addComment(actorSubject, args.nodeId, body),
-      (comment) => comment,
+      nodeId,
+      `#${nodeId}`,
+      { nodeId, body },
+      (s) => guild.addComment(s, nodeId, body),
+      (c) => c,
     );
   },
 });
-
-export const guildTools: readonly Tool[] = [
-  guildResolveMemberTool,
-  guildListTreeTool,
-  guildSearchNodesTool,
-  guildGetNodeTool,
-  guildNodeProgressTool,
-  guildCreateNodeTool,
-  guildUpdateNodeTool,
-  guildMoveNodeTool,
-  guildReplaceMembersTool,
-  guildAddCommentTool,
-];

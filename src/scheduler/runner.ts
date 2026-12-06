@@ -13,12 +13,7 @@ export class ScheduleRunner {
   #logger = new Logger("scheduler");
   #timer: ReturnType<typeof setInterval> | null = null;
   #ticking = false;
-  #lastDigestCheck = 0;
-  #lastStyleCheck = 0;
-  #lastJargonCheck = 0;
-  #lastImpressionCheck = 0;
-  #lastMemoryPurge = 0;
-  #lastStoragePurgeCheck = 0;
+  #lastChecks = new Map<string, number>();
 
   constructor(
     services: AgentServices,
@@ -31,14 +26,12 @@ export class ScheduleRunner {
   }
 
   public start(): void {
-    if (this.#timer) {
-      return;
+    if (!this.#timer) {
+      this.#timer = setInterval(() => {
+        void this.tick();
+      }, 1000);
+      this.#timer.unref();
     }
-
-    this.#timer = setInterval(() => {
-      void this.tick();
-    }, 1000);
-    this.#timer.unref();
   }
 
   public stop(): void {
@@ -58,52 +51,60 @@ export class ScheduleRunner {
     try {
       const now = Date.now();
       const settings = this.#services.getSettings();
-      const due = await this.#services.store.schedules.due(now);
+      const { store } = this.#services;
+      const due = await store.schedules.due(now);
 
-      for (const task of due) {
-        await this.#services.store.schedules.markFired(
-          task,
-          now,
-          settings.bot.timezone,
-        );
-        await this.#enqueueScheduleTask(task, now, "schedule", "触发");
+      // Commit schedule state + job enqueue atomically so a crash never drops one-shot tasks.
+      if (due.length > 0) {
+        store.database.tx(() => {
+          for (const task of due) {
+            store.schedules.markFiredSync(task, now, settings.bot.timezone);
+            this.#enqueueScheduleInTx(task, now, "schedule", "触发");
+          }
+        });
+        this.#wake();
       }
 
       if (
         settings.groupDigest.enabled &&
-        now - this.#lastDigestCheck >= 30_000
+        this.#isCheckDue("digest", 30_000, now)
       ) {
-        this.#lastDigestCheck = now;
         await this.#checkDigests(now);
       }
 
       if (
         settings.social.styleDistillEnabled &&
-        now - this.#lastStyleCheck >= 60_000
+        this.#isCheckDue("style", 60_000, now)
       ) {
-        this.#lastStyleCheck = now;
-        await this.#checkStyleDistill(now);
+        await this.#checkPeriodicGroupJob(now, {
+          kind: "style_distill",
+          cursorPrefix: "style_distill",
+          intervalHours: settings.social.styleDistillIntervalHours,
+          minMessages: settings.social.styleDistillMinMessages,
+        });
       }
 
       if (
         settings.social.jargonLearnEnabled &&
-        now - this.#lastJargonCheck >= 60_000
+        this.#isCheckDue("jargon", 60_000, now)
       ) {
-        this.#lastJargonCheck = now;
-        await this.#checkJargonDistill(now);
+        await this.#checkPeriodicGroupJob(now, {
+          kind: "jargon_distill",
+          cursorPrefix: "jargon_distill",
+          intervalHours: settings.social.jargonIntervalHours,
+          minMessages: settings.social.jargonMinMessages,
+        });
       }
 
       if (
         settings.social.impressionUpdateEnabled &&
-        now - this.#lastImpressionCheck >= 120_000
+        this.#isCheckDue("impression", 120_000, now)
       ) {
-        this.#lastImpressionCheck = now;
         await this.#checkImpressions(now);
       }
 
-      if (now - this.#lastMemoryPurge >= 600_000) {
-        this.#lastMemoryPurge = now;
-        const purged = await this.#services.store.memories.purgeExpired(now);
+      if (this.#isCheckDue("memory_purge", 600_000, now)) {
+        const purged = await store.memories.purgeExpired(now);
 
         if (purged > 0) {
           this.#logger.info("Purged expired memories", { count: purged });
@@ -112,10 +113,9 @@ export class ScheduleRunner {
 
       if (
         settings.storage.autoPurgeEnabled &&
-        now - this.#lastStoragePurgeCheck >= 600_000
+        this.#isCheckDue("storage_purge", 600_000, now)
       ) {
-        this.#lastStoragePurgeCheck = now;
-        await this.#checkStorageAutoPurge(now);
+        await this.runStorageAutoPurge(now);
       }
     } catch (error) {
       this.#logger.warn("Scheduler tick failed", {
@@ -145,28 +145,29 @@ export class ScheduleRunner {
       limit: 400,
     });
 
-    if (messages.length < settings.groupDigest.minMessages) {
-      return;
-    }
-
-    if (!settings.mainModel.apiKey || !settings.mainModel.model) {
+    if (
+      messages.length < settings.groupDigest.minMessages ||
+      !settings.mainModel.apiKey ||
+      !settings.mainModel.model
+    ) {
       return;
     }
 
     const chat = await store.chats.get(chatKey);
     const ids = new ModelIds();
     const gRef = ids.groupRef(groupId);
-    const windowStartIso = new Date(startTimeMs).toISOString();
-    const windowEndIso = new Date(endTimeMs).toISOString();
+    const startIso = new Date(startTimeMs).toISOString();
+    const endIso = new Date(endTimeMs).toISOString();
+    const tz = settings.bot.timezone;
     const task = [
       `请整理 QQ 群「${chat?.title || groupId}」（targetRef=${gRef}）的阶段讨论摘要。`,
-      `时间窗：${windowStartIso} ~ ${windowEndIso}（${formatDateTime(startTimeMs, settings.bot.timezone)} ~ ${formatDateTime(endTimeMs, settings.bot.timezone)}）。`,
-      `请调用 search_chat_messages(targetRef="${gRef}", startTimeIso="${windowStartIso}", endTimeIso="${windowEndIso}", limit=120) 获取消息（需要更多上下文时配合 read_chat_window），`,
+      `时间窗：${startIso} ~ ${endIso}（${formatDateTime(startTimeMs, tz)} ~ ${formatDateTime(endTimeMs, tz)}）。`,
+      `请调用 search_chat_messages(targetRef="${gRef}", startTimeIso="${startIso}", endTimeIso="${endIso}", limit=120) 获取消息（需要更多上下文时配合 read_chat_window），`,
       "并在 brief 字段直接输出清晰简洁的标准 GFM 中文 Markdown 摘要，保留关键技术结论及待办，禁止原始 HTML 标签、图片或公式语法。",
       `总结重点：${prompt}`,
     ].join("\n");
 
-    const subagentResult = await this.#subagents.run("chat_analyst", task, {
+    const res = await this.#subagents.run("chat_analyst", task, {
       services: this.#services,
       actor: {
         chatKey,
@@ -177,31 +178,24 @@ export class ScheduleRunner {
       },
       ids,
     });
-
-    const markdown = subagentResult.brief.trim();
+    const markdown = res.brief.trim();
 
     if (!markdown) {
       return;
     }
 
-    const day = formatDay(endTimeMs, settings.bot.timezone);
-    const groupLabel = chat?.title?.trim() || `群 ${groupId}`;
-    const title = `${groupLabel} 讨论摘要 (${day})`;
-    const section = `## ${formatDateTime(startTimeMs, settings.bot.timezone)} - ${formatDateTime(endTimeMs, settings.bot.timezone)}\n\n${markdown}\n`;
-
     const published = await bunko.publishOrAppend({
-      title,
+      title: `${chat?.title?.trim() || `群 ${groupId}`} 讨论摘要 (${formatDay(endTimeMs, tz)})`,
       folderId: folderId || settings.groupDigest.folderId || null,
-      markdown: section,
+      markdown: `## ${formatDateTime(startTimeMs, tz)} - ${formatDateTime(endTimeMs, tz)}\n\n${markdown}\n`,
       idempotencyKey: `group-digest:${groupId}:${startTimeMs}-${endTimeMs}`,
     });
-    const url = await this.#services.shortlink.shortenOrFallback(published.url);
 
     this.#logger.info("Published group digest to Bunko", {
       groupId,
       documentId: published.documentId,
       created: published.created,
-      url,
+      url: await this.#services.shortlink.shortenOrFallback(published.url),
     });
   }
 
@@ -212,12 +206,8 @@ export class ScheduleRunner {
       return false;
     }
 
-    await this.#enqueueScheduleTask(
-      task,
-      Date.now(),
-      "schedule-manual",
-      "立即执行",
-    );
+    this.#enqueueScheduleInTx(task, Date.now(), "schedule-manual", "立即执行");
+    this.#wake();
 
     return true;
   }
@@ -227,7 +217,7 @@ export class ScheduleRunner {
     lookbackHours = 24,
   ): Promise<void> {
     const now = Date.now();
-    const settings = this.#services.getSettings();
+    const { groupDigest } = this.#services.getSettings();
     const chatKey = makeChatKey("group", groupId);
 
     await this.#services.store.jobs.enqueue(
@@ -237,161 +227,14 @@ export class ScheduleRunner {
       {
         chatKey,
         groupId,
-        startTimeMs: now - lookbackHours * 3600 * 1000,
+        startTimeMs: now - lookbackHours * 3_600_000,
         endTimeMs: now,
-        prompt: settings.groupDigest.prompt,
-        folderId: settings.groupDigest.folderId,
+        prompt: groupDigest.prompt,
+        folderId: groupDigest.folderId,
       },
       now,
     );
     this.#wake();
-  }
-
-  async #checkDigests(now: number): Promise<void> {
-    const { store } = this.#services;
-    const settings = this.#services.getSettings();
-    const intervalMs = settings.groupDigest.intervalMinutes * 60 * 1000;
-
-    for (const groupId of settings.groupDigest.groups) {
-      const cursorKey = `digest_cursor:${groupId}`;
-      const saved = await store.cursors.get(cursorKey);
-      const startMs = saved ? Number(saved) : now - intervalMs;
-
-      if (!saved) {
-        await store.cursors.set(cursorKey, String(startMs));
-      }
-
-      if (now - startMs < intervalMs) {
-        continue;
-      }
-
-      const chatKey = makeChatKey("group", groupId);
-
-      await store.jobs.enqueue(
-        "group_digest",
-        `digest:${groupId}:${startMs}-${now}`,
-        chatKey,
-        {
-          chatKey,
-          groupId,
-          startTimeMs: startMs,
-          endTimeMs: now,
-          prompt: settings.groupDigest.prompt,
-          folderId: settings.groupDigest.folderId,
-        },
-        now,
-      );
-      await store.cursors.set(cursorKey, String(now));
-      this.#wake();
-    }
-  }
-
-  async #checkPeriodicGroupJob(
-    now: number,
-    options: {
-      kind: "style_distill" | "jargon_distill";
-      cursorPrefix: string;
-      intervalHours: number;
-      minMessages: number;
-    },
-  ): Promise<void> {
-    const { store } = this.#services;
-    const intervalMs = options.intervalHours * 3_600_000;
-    const chats = await store.chats.list();
-
-    for (const chat of chats) {
-      if (chat.kind !== "group" || !chat.enabled) {
-        continue;
-      }
-
-      const cursorKey = `${options.cursorPrefix}:${chat.chatKey}`;
-      const saved = await store.cursors.get(cursorKey);
-      const lastRunAt = saved ? Number(saved) : 0;
-
-      if (lastRunAt > 0 && now - lastRunAt < intervalMs) {
-        continue;
-      }
-
-      const recent = await store.messages.search(chat.chatKey, {
-        startTimeMs: lastRunAt > 0 ? lastRunAt : now - intervalMs,
-        endTimeMs: now,
-        limit: options.minMessages + 20,
-      });
-      const userCount = recent.filter((m) => !m.isBot && m.text.trim()).length;
-
-      if (userCount < options.minMessages) {
-        continue;
-      }
-
-      await store.jobs.enqueue(
-        options.kind,
-        `${options.cursorPrefix}:${chat.chatKey}:${Math.floor(now / intervalMs)}`,
-        chat.chatKey,
-        { chatKey: chat.chatKey },
-        now,
-      );
-      await store.cursors.set(cursorKey, String(now));
-      this.#wake();
-    }
-  }
-
-  #checkStyleDistill(now: number): Promise<void> {
-    const settings = this.#services.getSettings();
-
-    return this.#checkPeriodicGroupJob(now, {
-      kind: "style_distill",
-      cursorPrefix: "style_distill",
-      intervalHours: settings.social.styleDistillIntervalHours,
-      minMessages: settings.social.styleDistillMinMessages,
-    });
-  }
-
-  #checkJargonDistill(now: number): Promise<void> {
-    const settings = this.#services.getSettings();
-
-    return this.#checkPeriodicGroupJob(now, {
-      kind: "jargon_distill",
-      cursorPrefix: "jargon_distill",
-      intervalHours: settings.social.jargonIntervalHours,
-      minMessages: settings.social.jargonMinMessages,
-    });
-  }
-
-  async #checkImpressions(now: number): Promise<void> {
-    const { store } = this.#services;
-    const settings = this.#services.getSettings();
-    const intervalMs = settings.social.impressionIntervalHours * 3_600_000;
-    const active = await store.messages.activeUsersSince(
-      now - intervalMs,
-      settings.social.impressionMinMessages,
-      10,
-    );
-
-    for (const user of active) {
-      const existing = await store.impressions.get(user.userId);
-
-      if (existing?.locked) {
-        continue;
-      }
-
-      const cursorKey = `impression_update:${user.userId}`;
-      const saved = await store.cursors.get(cursorKey);
-      const lastRunAt = saved ? Number(saved) : 0;
-
-      if (lastRunAt > 0 && now - lastRunAt < intervalMs) {
-        continue;
-      }
-
-      await store.jobs.enqueue(
-        "impression_update",
-        `impression-update:${user.userId}:${Math.floor(now / intervalMs)}`,
-        makeChatKey("private", user.userId),
-        { userId: user.userId, displayName: user.displayName },
-        now,
-      );
-      await store.cursors.set(cursorKey, String(now));
-      this.#wake();
-    }
   }
 
   public async runStorageAutoPurge(now = Date.now()): Promise<boolean> {
@@ -403,32 +246,28 @@ export class ScheduleRunner {
     }
 
     const cursorKey = "storage_auto_purge";
-    const saved = await store.cursors.get(cursorKey);
-    const lastRunAt = saved ? Number(saved) : 0;
+    const lastRunAt = Number((await store.cursors.get(cursorKey)) ?? 0);
 
     if (lastRunAt > 0 && now - lastRunAt < 86_400_000) {
       return false;
     }
 
     // Auto-purge ONLY operational records (never local chat messages).
-    const [llmRes, tapeRes, logRes] = [
-      await store.maintenance.purgeData({
-        olderThanDays: storage.llmTracesRetentionDays,
-        scopes: ["llm_traces"],
-        compact: false,
-      }),
-      await store.maintenance.purgeData({
-        olderThanDays: storage.archivedTapeRetentionDays,
-        scopes: ["archived_tape"],
-        compact: false,
-      }),
-      await store.maintenance.purgeData({
-        olderThanDays: storage.runtimeLogsRetentionDays,
-        scopes: ["runtime_logs"],
-        compact: false,
-      }),
-    ];
-
+    const llmRes = await store.maintenance.purgeData({
+      olderThanDays: storage.llmTracesRetentionDays,
+      scopes: ["llm_traces"],
+      compact: false,
+    });
+    const tapeRes = await store.maintenance.purgeData({
+      olderThanDays: storage.archivedTapeRetentionDays,
+      scopes: ["archived_tape"],
+      compact: false,
+    });
+    const logRes = await store.maintenance.purgeData({
+      olderThanDays: storage.runtimeLogsRetentionDays,
+      scopes: ["runtime_logs"],
+      compact: false,
+    });
     const affected =
       llmRes.trimmedLlmUsage +
       tapeRes.deletedTapeEntries +
@@ -437,12 +276,9 @@ export class ScheduleRunner {
       logRes.deletedDeliveries +
       logRes.deletedExpiredMemories;
 
-    let freedBytes = 0;
-
     if (affected > 0) {
-      const compacted = await store.maintenance.compactDatabase();
+      const { freedBytes } = await store.maintenance.compactDatabase();
 
-      freedBytes = compacted.freedBytes;
       this.#logger.info("Auto-purged operational storage records", {
         trimmedLlmUsage: llmRes.trimmedLlmUsage,
         deletedTapeEntries: tapeRes.deletedTapeEntries,
@@ -458,22 +294,168 @@ export class ScheduleRunner {
     return affected > 0;
   }
 
-  async #checkStorageAutoPurge(now: number): Promise<void> {
-    await this.runStorageAutoPurge(now);
+  #isCheckDue(key: string, intervalMs: number, now: number): boolean {
+    if (now - (this.#lastChecks.get(key) ?? 0) < intervalMs) {
+      return false;
+    }
+
+    this.#lastChecks.set(key, now);
+
+    return true;
   }
 
-  async #enqueueScheduleTask(
+  async #checkDigests(now: number): Promise<void> {
+    const { store } = this.#services;
+    const { groupDigest } = this.#services.getSettings();
+    const intervalMs = groupDigest.intervalMinutes * 60_000;
+    let enqueued = false;
+
+    for (const groupId of groupDigest.groups) {
+      const cursorKey = `digest_cursor:${groupId}`;
+      const saved = await store.cursors.get(cursorKey);
+      const startMs = saved ? Number(saved) : now - intervalMs;
+
+      if (!saved) {
+        await store.cursors.set(cursorKey, String(startMs));
+      }
+
+      if (now - startMs < intervalMs) {
+        continue;
+      }
+
+      const chatKey = makeChatKey("group", groupId);
+
+      store.database.tx(() => {
+        store.jobs.enqueueSync(
+          "group_digest",
+          `digest:${groupId}:${startMs}-${now}`,
+          chatKey,
+          {
+            chatKey,
+            groupId,
+            startTimeMs: startMs,
+            endTimeMs: now,
+            prompt: groupDigest.prompt,
+            folderId: groupDigest.folderId,
+          },
+          now,
+        );
+        store.cursors.setSync(cursorKey, String(now));
+      });
+      enqueued = true;
+    }
+
+    if (enqueued) {
+      this.#wake();
+    }
+  }
+
+  async #checkPeriodicGroupJob(
+    now: number,
+    opts: {
+      kind: "style_distill" | "jargon_distill";
+      cursorPrefix: string;
+      intervalHours: number;
+      minMessages: number;
+    },
+  ): Promise<void> {
+    const { store } = this.#services;
+    const intervalMs = opts.intervalHours * 3_600_000;
+    let enqueued = false;
+
+    for (const chat of await store.chats.list()) {
+      if (chat.kind !== "group" || !chat.enabled) {
+        continue;
+      }
+
+      const cursorKey = `${opts.cursorPrefix}:${chat.chatKey}`;
+      const lastRunAt = Number((await store.cursors.get(cursorKey)) ?? 0);
+
+      if (lastRunAt > 0 && now - lastRunAt < intervalMs) {
+        continue;
+      }
+
+      const userCount = await store.messages.countUserMessagesSince(
+        chat.chatKey,
+        lastRunAt > 0 ? lastRunAt : now - intervalMs,
+        now,
+      );
+
+      if (userCount < opts.minMessages) {
+        continue;
+      }
+
+      store.database.tx(() => {
+        store.jobs.enqueueSync(
+          opts.kind,
+          `${opts.cursorPrefix}:${chat.chatKey}:${Math.floor(now / intervalMs)}`,
+          chat.chatKey,
+          { chatKey: chat.chatKey },
+          now,
+        );
+        store.cursors.setSync(cursorKey, String(now));
+      });
+      enqueued = true;
+    }
+
+    if (enqueued) {
+      this.#wake();
+    }
+  }
+
+  async #checkImpressions(now: number): Promise<void> {
+    const { store } = this.#services;
+    const { social } = this.#services.getSettings();
+    const intervalMs = social.impressionIntervalHours * 3_600_000;
+    const active = await store.messages.activeUsersSince(
+      now - intervalMs,
+      social.impressionMinMessages,
+      10,
+    );
+    let enqueued = false;
+
+    for (const user of active) {
+      if ((await store.impressions.get(user.userId))?.locked) {
+        continue;
+      }
+
+      const cursorKey = `impression_update:${user.userId}`;
+      const lastRunAt = Number((await store.cursors.get(cursorKey)) ?? 0);
+
+      if (lastRunAt > 0 && now - lastRunAt < intervalMs) {
+        continue;
+      }
+
+      store.database.tx(() => {
+        store.jobs.enqueueSync(
+          "impression_update",
+          `impression-update:${user.userId}:${Math.floor(now / intervalMs)}`,
+          makeChatKey("private", user.userId),
+          { userId: user.userId, displayName: user.displayName },
+          now,
+        );
+        store.cursors.setSync(cursorKey, String(now));
+      });
+      enqueued = true;
+    }
+
+    if (enqueued) {
+      this.#wake();
+    }
+  }
+
+  #enqueueScheduleInTx(
     task: ScheduleRecord,
     now: number,
     dedupePrefix: string,
     actionLabel: string,
-  ): Promise<void> {
+  ): void {
     const hasTarget = Boolean(task.kind && task.chatId);
     const kind = hasTarget ? (task.kind as "group" | "private") : "private";
     const chatId = hasTarget ? task.chatId : "0";
     const chatKey: ChatKey = makeChatKey(kind, chatId);
 
-    await this.#services.store.jobs.enqueue(
+    this.#services.store.jobs.enqueueSync(
       "invoke",
       `${dedupePrefix}:${task.id}:${now}`,
       chatKey,
@@ -489,6 +471,5 @@ export class ScheduleRunner {
       },
       now,
     );
-    this.#wake();
   }
 }

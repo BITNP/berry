@@ -25,7 +25,6 @@ import {
   useMessage,
 } from "naive-ui";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
 
 import { apiFetch } from "../api/client.ts";
 import TraceInspector from "../components/TraceInspector.vue";
@@ -34,13 +33,19 @@ import GlobalContextPane from "../components/ai/GlobalContextPane.vue";
 import UsageStatsPane from "../components/ai/UsageStatsPane.vue";
 import { useChatOptions } from "../composables/useChatOptions.ts";
 import { useLiveRefresh } from "../composables/useEventStream.ts";
-import type { AiTraceView, TraceOutcome } from "../utils/ai.ts";
+import { useQuerySync } from "../composables/useUrlQuery.ts";
+import { useIsMobile } from "../composables/useViewport.ts";
+import type { AiTraceView } from "../utils/ai.ts";
 import {
   PURPOSE_FILTER_OPTIONS,
   formatDurationHuman,
+  outcomeTagType,
   purposeMeta,
 } from "../utils/ai.ts";
 import { formatTime } from "../utils/format.ts";
+
+type AiTab = "calls" | "context" | "usage";
+type TraceScope = "active" | "all" | "error";
 
 interface JobCountsSummary {
   pending: number;
@@ -48,70 +53,30 @@ interface JobCountsSummary {
   failed: number;
 }
 
-type AiTab = "calls" | "context" | "usage";
-type TraceScope = "active" | "all" | "error";
-
-const route = useRoute();
-const router = useRouter();
+const { route, replaceQuery } = useQuerySync();
 const message = useMessage();
 const { chatOptions } = useChatOptions();
+const isMobile = useIsMobile(960);
 
-function resolveTab(rawTab: unknown): AiTab {
-  if (rawTab === "context" || rawTab === "usage") {
-    return rawTab;
-  }
-
-  return "calls";
-}
+const resolveTab = (raw: unknown): AiTab =>
+  raw === "context" || raw === "usage" ? raw : "calls";
 
 function resolveScope(
-  rawScope: unknown,
-  rawStatus: unknown,
-  rawTab: unknown,
+  scope: unknown,
+  status: unknown,
+  tab: unknown,
   purpose: string | null,
 ): TraceScope {
-  if (rawScope === "active" || rawScope === "all" || rawScope === "error") {
-    return rawScope;
+  if (scope === "active" || scope === "all" || scope === "error") {
+    return scope;
   }
 
-  if (rawStatus === "error") {
+  if (status === "error") {
     return "error";
   }
 
-  if (purpose === "gate" || rawTab === "gate") {
-    return "all";
-  }
-
-  return "active";
+  return purpose === "gate" || tab === "gate" ? "all" : "active";
 }
-
-const activeTab = ref<AiTab>(resolveTab(route.query.tab));
-const contextMode = ref<"active" | "full">(
-  route.query.mode === "full" ? "full" : "active",
-);
-const loadingTraces = ref(false);
-const traces = ref<AiTraceView[]>([]);
-const totalTraces = ref(0);
-const initialTraceId =
-  typeof route.query.trace === "string" && route.query.trace
-    ? route.query.trace
-    : null;
-const selectedTraceId = ref<string | null>(initialTraceId);
-const pinnedTraceId = ref<string | null>(initialTraceId);
-const jobCounts = ref<JobCountsSummary>({ pending: 0, running: 0, failed: 0 });
-const retryingJobs = ref(false);
-const dryRunOpen = ref(false);
-const streamPaused = ref(false);
-
-const contextPaneRef = ref<InstanceType<typeof GlobalContextPane> | null>(null);
-const usagePaneRef = ref<InstanceType<typeof UsageStatsPane> | null>(null);
-
-const hasJobBanner = computed(
-  () =>
-    jobCounts.value.running > 0 ||
-    jobCounts.value.pending > 0 ||
-    jobCounts.value.failed > 0,
-);
 
 const initialPurpose =
   typeof route.query.purpose === "string" && route.query.purpose
@@ -120,7 +85,10 @@ const initialPurpose =
       ? "gate"
       : null;
 
-const filterPurpose = ref<string | null>(initialPurpose);
+const activeTab = ref<AiTab>(resolveTab(route.query.tab));
+const contextMode = ref<"active" | "full">(
+  route.query.mode === "full" ? "full" : "active",
+);
 const traceScope = ref<TraceScope>(
   resolveScope(
     route.query.scope,
@@ -129,6 +97,7 @@ const traceScope = ref<TraceScope>(
     initialPurpose,
   ),
 );
+const filterPurpose = ref<string | null>(initialPurpose);
 const filterChatKey = ref<string | null>(
   typeof route.query.chatKey === "string" && route.query.chatKey
     ? route.query.chatKey
@@ -138,118 +107,128 @@ const filterSearch = ref(
   typeof route.query.q === "string" ? route.query.q : "",
 );
 
-const isMobile = ref(false);
+const initialTraceId =
+  typeof route.query.trace === "string" && route.query.trace
+    ? route.query.trace
+    : null;
+const selectedTraceId = ref<string | null>(initialTraceId);
+const pinnedTraceId = ref<string | null>(initialTraceId);
 const mobileShowDetail = ref(false);
-let mediaQuery: MediaQueryList | null = null;
 
-function handleViewportChange(event: MediaQueryListEvent | MediaQueryList) {
-  isMobile.value = event.matches;
-  if (!event.matches) {
-    mobileShowDetail.value = false;
-  }
-}
+const loadingTraces = ref(false);
+const loadingDetail = ref(false);
+const traces = ref<AiTraceView[]>([]);
+const totalTraces = ref(0);
+const traceDetail = ref<AiTraceView | null>(null);
+const jobCounts = ref<JobCountsSummary>({ pending: 0, running: 0, failed: 0 });
+const retryingJobs = ref(false);
+const dryRunOpen = ref(false);
+const streamPaused = ref(false);
 
-const selectedTrace = computed(
-  () => traces.value.find((t) => t.id === selectedTraceId.value) ?? null,
+const contextPaneRef = ref<InstanceType<typeof GlobalContextPane> | null>(null);
+const usagePaneRef = ref<InstanceType<typeof UsageStatsPane> | null>(null);
+
+let detailSeq = 0;
+
+const hasJobBanner = computed(
+  () =>
+    jobCounts.value.running > 0 ||
+    jobCounts.value.pending > 0 ||
+    jobCounts.value.failed > 0,
 );
 
-function buildUrlQuery(): Record<string, string> {
-  const query: Record<string, string> = {};
+const activeTrace = computed(
+  () =>
+    (traceDetail.value?.id === selectedTraceId.value
+      ? traceDetail.value
+      : null) ??
+    traces.value.find((t) => t.id === selectedTraceId.value) ??
+    null,
+);
 
+function syncUrl() {
   if (activeTab.value !== "calls") {
-    query.tab = activeTab.value;
-    if (activeTab.value === "context" && contextMode.value === "full") {
-      query.mode = "full";
-    }
+    replaceQuery({
+      tab: activeTab.value,
+      mode:
+        activeTab.value === "context" && contextMode.value === "full"
+          ? "full"
+          : undefined,
+    });
 
-    return query;
+    return;
   }
 
-  if (traceScope.value !== "active") {
-    query.scope = traceScope.value;
-  }
-
-  if (filterPurpose.value) {
-    query.purpose = filterPurpose.value;
-  }
-
-  if (filterChatKey.value) {
-    query.chatKey = filterChatKey.value;
-  }
-
-  const trimmed = filterSearch.value.trim();
-
-  if (trimmed) {
-    query.q = trimmed;
-  }
-
-  if (pinnedTraceId.value) {
-    query.trace = pinnedTraceId.value;
-  }
-
-  return query;
-}
-
-function sameQuery(next: Record<string, string>): boolean {
-  const currentKeys = Object.keys(route.query).filter((k) => {
-    const v = route.query[k];
-
-    return typeof v === "string" && v !== "";
+  replaceQuery({
+    scope: traceScope.value === "active" ? undefined : traceScope.value,
+    purpose: filterPurpose.value,
+    chatKey: filterChatKey.value,
+    q: filterSearch.value,
+    trace: pinnedTraceId.value,
   });
-  const nextKeys = Object.keys(next);
-
-  if (currentKeys.length !== nextKeys.length) {
-    return false;
-  }
-
-  return nextKeys.every((k) => route.query[k] === next[k]);
 }
 
-function syncUrlQuery() {
-  const next = buildUrlQuery();
+async function loadTraceDetail(id: string | null) {
+  const seq = ++detailSeq;
 
-  if (!sameQuery(next)) {
-    void router.replace({ query: next });
+  if (!id) {
+    traceDetail.value = null;
+    loadingDetail.value = false;
+
+    return;
+  }
+
+  loadingDetail.value = true;
+
+  try {
+    const detail = await apiFetch<AiTraceView>(
+      `/api/admin/ai/traces/${encodeURIComponent(id)}`,
+    );
+
+    if (seq === detailSeq) {
+      traceDetail.value = detail;
+    }
+  } catch {
+    // Keep summary view on transient detail failure.
+  } finally {
+    if (seq === detailSeq) {
+      loadingDetail.value = false;
+    }
   }
 }
 
 function selectTrace(trace: AiTraceView) {
   selectedTraceId.value = trace.id;
   pinnedTraceId.value = trace.id;
-  syncUrlQuery();
+  syncUrl();
+  void loadTraceDetail(trace.id);
   if (isMobile.value) {
     mobileShowDetail.value = true;
   }
 }
 
 function traceHeadline(trace: AiTraceView): string {
-  const firstMsg = trace.triggerMessages[0];
+  const first = trace.triggerMessages[0];
 
-  if (firstMsg) {
-    const text = firstMsg.text.replaceAll(/\s+/g, " ").trim();
+  if (first) {
+    const text = first.text.replaceAll(/\s+/g, " ").trim();
 
     if (text) {
       return text;
     }
 
-    if (firstMsg.assets.length > 0) {
-      return `[附件 ×${firstMsg.assets.length}]`;
+    if (first.assets.length > 0) {
+      return `[附件 ×${first.assets.length}]`;
     }
   }
 
-  if (trace.instruction) {
-    return trace.instruction.replaceAll(/\s+/g, " ").trim();
-  }
-
-  if (trace.failedJobs[0]?.summary) {
-    return trace.failedJobs[0].summary;
-  }
-
-  if (trace.failedDeliveries[0]?.summary) {
-    return trace.failedDeliveries[0].summary;
-  }
-
-  return trace.outcome.preview || "后台模型调用";
+  return (
+    trace.instruction?.replaceAll(/\s+/g, " ").trim() ||
+    trace.failedJobs[0]?.summary ||
+    trace.failedDeliveries[0]?.summary ||
+    trace.outcome.preview ||
+    "后台模型调用"
+  );
 }
 
 function traceSender(trace: AiTraceView): string {
@@ -269,69 +248,33 @@ function traceSender(trace: AiTraceView): string {
     return `任务 #${trace.failedJobs[0].id}`;
   }
 
-  if (trace.failedDeliveries[0]) {
-    return `投递 #${trace.failedDeliveries[0].id}`;
-  }
-
-  return "";
+  return trace.failedDeliveries[0]
+    ? `投递 #${trace.failedDeliveries[0].id}`
+    : "";
 }
 
-function summarizeStepBadges(trace: AiTraceView): {
-  label: string;
-  type: "default" | "info" | "success" | "warning" | "primary";
-}[] {
+function stepBadges(trace: AiTraceView) {
   const counts = new Map<
     string,
-    {
-      label: string;
-      type: "default" | "info" | "success" | "warning" | "primary";
-      count: number;
-    }
+    { label: string; type: ReturnType<typeof purposeMeta>["type"]; n: number }
   >();
 
   for (const step of trace.steps) {
     const meta = purposeMeta(step.purpose);
-    const shortLabel = meta.label.replace(/^子代理：/, "");
-    const existing = counts.get(shortLabel);
+    const short = meta.label.replace(/^子代理：/, "");
+    const cur = counts.get(short);
 
-    if (existing) {
-      existing.count++;
+    if (cur) {
+      cur.n++;
     } else {
-      counts.set(shortLabel, { label: shortLabel, type: meta.type, count: 1 });
+      counts.set(short, { label: short, type: meta.type, n: 1 });
     }
   }
 
-  return [...counts.values()].map((item) => ({
-    label: item.count > 1 ? `${item.label} ×${item.count}` : item.label,
-    type: item.type,
+  return [...counts.values()].slice(0, 3).map((i) => ({
+    label: i.n > 1 ? `${i.label} ×${i.n}` : i.label,
+    type: i.type,
   }));
-}
-
-function outcomeTagType(
-  kind: TraceOutcome["kind"],
-): "success" | "info" | "warning" | "error" | "default" | "primary" {
-  switch (kind) {
-    case "reply": {
-      return "primary";
-    }
-
-    case "reaction":
-    case "vision": {
-      return "info";
-    }
-
-    case "memory": {
-      return "success";
-    }
-
-    case "error": {
-      return "error";
-    }
-
-    default: {
-      return "default";
-    }
-  }
 }
 
 async function loadTraces() {
@@ -341,6 +284,7 @@ async function loadTraces() {
     const params = new URLSearchParams({
       limit: "80",
       scope: traceScope.value,
+      summary: "true",
     });
 
     if (filterPurpose.value) {
@@ -355,50 +299,35 @@ async function loadTraces() {
       params.set("search", filterSearch.value.trim());
     }
 
-    const res = await apiFetch<{ items: AiTraceView[]; total: number }>(
-      `/api/admin/ai/traces?${params.toString()}`,
-    );
+    const res = await apiFetch<{
+      items: AiTraceView[];
+      total: number;
+      jobCounts?: JobCountsSummary;
+    }>(`/api/admin/ai/traces?${params.toString()}`);
 
     traces.value = res.items;
     totalTraces.value = res.total;
+    if (res.jobCounts) {
+      jobCounts.value = res.jobCounts;
+    }
 
-    if (
-      res.items.length > 0 &&
-      (!selectedTraceId.value ||
-        !res.items.some((item) => item.id === selectedTraceId.value))
-    ) {
-      selectedTraceId.value = res.items[0].id;
+    const hasSelected =
+      selectedTraceId.value &&
+      res.items.some((item) => item.id === selectedTraceId.value);
+
+    if (!hasSelected) {
+      selectedTraceId.value = res.items[0]?.id ?? null;
       if (pinnedTraceId.value) {
         pinnedTraceId.value = null;
-        syncUrlQuery();
-      }
-    } else if (res.items.length === 0) {
-      selectedTraceId.value = null;
-      if (pinnedTraceId.value) {
-        pinnedTraceId.value = null;
-        syncUrlQuery();
+        syncUrl();
       }
     }
+
+    await loadTraceDetail(selectedTraceId.value);
   } catch (err) {
     message.error(err instanceof Error ? err.message : "加载追踪链路失败");
   } finally {
     loadingTraces.value = false;
-  }
-}
-
-async function loadJobStatus() {
-  try {
-    const res = await apiFetch<{ counts?: Partial<JobCountsSummary> }>(
-      "/api/admin/jobs?limit=1",
-    );
-
-    jobCounts.value = {
-      pending: res.counts?.pending ?? 0,
-      running: res.counts?.running ?? 0,
-      failed: res.counts?.failed ?? 0,
-    };
-  } catch {
-    // Non-critical live strip; keep previous counts silently.
   }
 }
 
@@ -412,7 +341,7 @@ async function handleRetryAllFailed() {
     );
 
     message.success(`已重新入队 ${res.retried} 个失败任务`);
-    await Promise.all([loadJobStatus(), loadTraces()]);
+    await loadTraces();
   } catch (err) {
     message.error(err instanceof Error ? err.message : "批量重试失败");
   } finally {
@@ -433,41 +362,24 @@ async function refreshAll() {
     return;
   }
 
-  await Promise.all([loadTraces(), loadJobStatus()]);
-}
-
-function togglePause() {
-  streamPaused.value = !streamPaused.value;
+  await loadTraces();
 }
 
 useLiveRefresh({
-  events: ["llm_call", "gate_decision"],
+  events: ["llm_call", "gate_decision", "job_update"],
   paused: streamPaused,
   debounceMs: 600,
-  refresh: () => {
-    if (activeTab.value === "calls") {
-      void loadTraces();
-    }
-  },
-});
-
-useLiveRefresh({
-  events: ["job_update"],
-  paused: streamPaused,
-  debounceMs: 400,
-  refresh: () => {
-    void loadJobStatus();
-    if (activeTab.value === "calls" && traceScope.value === "error") {
-      void loadTraces();
-    }
-  },
+  enabled: () => activeTab.value === "calls",
+  refresh: () => loadTraces(),
 });
 
 let filterTimer: ReturnType<typeof setTimeout> | null = null;
 
 watch([traceScope, filterPurpose, filterChatKey], () => {
-  syncUrlQuery();
-  void loadTraces();
+  syncUrl();
+  if (activeTab.value === "calls") {
+    void loadTraces();
+  }
 });
 
 watch(filterSearch, () => {
@@ -476,13 +388,24 @@ watch(filterSearch, () => {
   }
 
   filterTimer = setTimeout(() => {
-    syncUrlQuery();
-    void loadTraces();
+    syncUrl();
+    if (activeTab.value === "calls") {
+      void loadTraces();
+    }
   }, 240);
 });
 
-watch([activeTab, contextMode], () => {
-  syncUrlQuery();
+watch([activeTab, contextMode], ([tab], [prevTab]) => {
+  syncUrl();
+  if (tab === "calls" && prevTab !== "calls" && traces.value.length === 0) {
+    void loadTraces();
+  }
+});
+
+watch(isMobile, (mobile) => {
+  if (!mobile) {
+    mobileShowDetail.value = false;
+  }
 });
 
 watch(
@@ -491,67 +414,60 @@ watch(
     activeTab.value = resolveTab(q.tab);
     contextMode.value = q.mode === "full" ? "full" : "active";
 
-    const nextChatKey =
+    const nextChat =
       typeof q.chatKey === "string" && q.chatKey ? q.chatKey : null;
-
-    if (nextChatKey !== filterChatKey.value) {
-      filterChatKey.value = nextChatKey;
-    }
-
     const nextPurpose =
       typeof q.purpose === "string" && q.purpose
         ? q.purpose
         : q.tab === "gate"
           ? "gate"
           : null;
+    const nextScope = resolveScope(q.scope, q.status, q.tab, nextPurpose);
+    const nextSearch = typeof q.q === "string" ? q.q : "";
+    const nextTrace = typeof q.trace === "string" && q.trace ? q.trace : null;
+
+    if (nextChat !== filterChatKey.value) {
+      filterChatKey.value = nextChat;
+    }
 
     if (nextPurpose !== filterPurpose.value) {
       filterPurpose.value = nextPurpose;
     }
 
-    const nextScope = resolveScope(q.scope, q.status, q.tab, nextPurpose);
-
     if (nextScope !== traceScope.value) {
       traceScope.value = nextScope;
     }
-
-    const nextSearch = typeof q.q === "string" ? q.q : "";
 
     if (nextSearch !== filterSearch.value) {
       filterSearch.value = nextSearch;
     }
 
-    const nextTrace = typeof q.trace === "string" && q.trace ? q.trace : null;
-
     if (nextTrace !== pinnedTraceId.value) {
       pinnedTraceId.value = nextTrace;
       if (nextTrace) {
         selectedTraceId.value = nextTrace;
+        void loadTraceDetail(nextTrace);
       }
     }
   },
 );
 
 onMounted(() => {
-  mediaQuery = window.matchMedia("(max-width: 960px)");
-  handleViewportChange(mediaQuery);
-  mediaQuery.addEventListener("change", handleViewportChange);
-
   if (
     route.query.tab === "gate" ||
     route.query.tab === "jobs" ||
     route.query.tab === "deliveries" ||
     route.query.status === "error"
   ) {
-    syncUrlQuery();
+    syncUrl();
   }
 
-  void loadTraces();
-  void loadJobStatus();
+  if (activeTab.value === "calls") {
+    void loadTraces();
+  }
 });
 
 onUnmounted(() => {
-  mediaQuery?.removeEventListener("change", handleViewportChange);
   if (filterTimer) {
     clearTimeout(filterTimer);
   }
@@ -578,7 +494,7 @@ onUnmounted(() => {
           </template>
           分流试跑
         </NButton>
-        <NButton size="small" @click="togglePause">
+        <NButton size="small" @click="streamPaused = !streamPaused">
           <template #icon>
             <Play v-if="streamPaused" :size="14" />
             <Pause v-else :size="14" />
@@ -594,7 +510,7 @@ onUnmounted(() => {
       </NSpace>
     </div>
 
-    <NTabs v-model:value="activeTab" class="ai-tabs" type="line">
+    <NTabs v-model:value="activeTab" type="line">
       <NTabPane name="calls" tab="执行链路">
         <NAlert
           v-if="hasJobBanner"
@@ -604,23 +520,18 @@ onUnmounted(() => {
         >
           <div class="jobs-strip">
             <span class="tabular">
-              后台任务：
-              <template v-if="jobCounts.running > 0">
-                运行中 {{ jobCounts.running }}
-              </template>
-              <template v-if="jobCounts.pending > 0">
-                {{ jobCounts.running > 0 ? " · " : "" }}排队
-                {{ jobCounts.pending }}
-              </template>
-              <template v-if="jobCounts.failed > 0">
-                {{
-                  jobCounts.running > 0 || jobCounts.pending > 0 ? " · " : ""
-                }}失败 {{ jobCounts.failed }}
-              </template>
+              后台任务：{{
+                [
+                  jobCounts.running > 0 ? `运行中 ${jobCounts.running}` : "",
+                  jobCounts.pending > 0 ? `排队 ${jobCounts.pending}` : "",
+                  jobCounts.failed > 0 ? `失败 ${jobCounts.failed}` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              }}
             </span>
-            <NSpace :size="8">
+            <NSpace v-if="jobCounts.failed > 0" :size="8">
               <NButton
-                v-if="jobCounts.failed > 0"
                 :loading="retryingJobs"
                 secondary
                 size="tiny"
@@ -633,7 +544,7 @@ onUnmounted(() => {
                 重试全部失败
               </NButton>
               <NButton
-                v-if="jobCounts.failed > 0 && traceScope !== 'error'"
+                v-if="traceScope !== 'error'"
                 quaternary
                 size="tiny"
                 @click="traceScope = 'error'"
@@ -652,7 +563,7 @@ onUnmounted(() => {
           </NRadioGroup>
           <NSelect
             v-model:value="filterPurpose"
-            class="w-175"
+            class="w-md"
             clearable
             :options="PURPOSE_FILTER_OPTIONS"
             placeholder="全部环节"
@@ -660,7 +571,7 @@ onUnmounted(() => {
           />
           <NSelect
             v-model:value="filterChatKey"
-            class="w-240"
+            class="w-lg"
             clearable
             filterable
             :options="chatOptions"
@@ -670,7 +581,7 @@ onUnmounted(() => {
           />
           <NInput
             v-model:value="filterSearch"
-            class="w-240"
+            class="w-lg"
             clearable
             placeholder="搜索消息、发送者或工具"
             size="small"
@@ -715,11 +626,7 @@ onUnmounted(() => {
                     {{ formatTime(trace.endedAt) }}
                   </span>
                 </div>
-
-                <div class="trace-row-headline">
-                  {{ traceHeadline(trace) }}
-                </div>
-
+                <div class="trace-row-headline">{{ traceHeadline(trace) }}</div>
                 <div class="trace-row-bottom">
                   <div class="trace-row-pills">
                     <NTag
@@ -730,7 +637,7 @@ onUnmounted(() => {
                       {{ trace.outcome.label }}
                     </NTag>
                     <NTag
-                      v-for="badge in summarizeStepBadges(trace).slice(0, 3)"
+                      v-for="badge in stepBadges(trace)"
                       :key="badge.label"
                       :bordered="false"
                       size="tiny"
@@ -761,7 +668,9 @@ onUnmounted(() => {
               </NButton>
             </div>
             <div class="trace-detail-scroll">
-              <TraceInspector :trace="selectedTrace" @refresh="refreshAll" />
+              <NSpin :show="loadingDetail && !traceDetail">
+                <TraceInspector :trace="activeTrace" @refresh="refreshAll" />
+              </NSpin>
             </div>
           </div>
         </div>
@@ -797,11 +706,6 @@ onUnmounted(() => {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  font-size: 13px;
-}
-
-.mb-sm {
-  margin-bottom: 10px;
 }
 
 .trace-workbench {
@@ -851,27 +755,31 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 5px;
   cursor: pointer;
-  transition: background-color 0.12s ease;
 }
 
-.trace-row:hover {
+.trace-row:hover,
+.trace-row.active {
   background: var(--berry-surface);
 }
 
 .trace-row.active {
-  background: var(--berry-surface);
-  border-left-color: #e11d48;
+  border-left-color: var(--berry-accent);
 }
 
 .trace-row.error:not(.active) {
-  border-left-color: rgba(239, 68, 68, 0.55);
+  border-left-color: var(--berry-error);
 }
 
-.trace-row-top {
+.trace-row-top,
+.trace-row-bottom {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.trace-row-bottom {
+  justify-content: space-between;
 }
 
 .trace-row-chat {
@@ -882,19 +790,26 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.trace-row-sender {
+.trace-row-sender,
+.trace-row-time,
+.trace-row-dur {
   font-size: 11px;
   color: var(--berry-muted);
+}
+
+.trace-row-sender {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.trace-row-time,
+.trace-row-dur {
+  flex-shrink: 0;
+}
+
 .trace-row-time {
   margin-left: auto;
-  flex-shrink: 0;
-  font-size: 11px;
-  color: var(--berry-muted);
 }
 
 .trace-row-headline {
@@ -907,25 +822,11 @@ onUnmounted(() => {
   word-break: break-word;
 }
 
-.trace-row-bottom {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 .trace-row-pills {
   display: flex;
-  align-items: center;
   flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
-}
-
-.trace-row-dur {
-  flex-shrink: 0;
-  font-size: 11px;
-  color: var(--berry-muted);
 }
 
 .trace-detail-pane {
@@ -933,7 +834,6 @@ onUnmounted(() => {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  background: var(--berry-surface);
 }
 
 .trace-detail-scroll {

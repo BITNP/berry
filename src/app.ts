@@ -19,8 +19,8 @@ import { GatewayEventSubscriber } from "./gateway/events.ts";
 import { GuildAutomationRunner } from "./guild/automation.ts";
 import { GuildInternalClient } from "./guild/client.ts";
 import { IdentityDirectory } from "./identity/keycloak.ts";
-import type { JobRegistry } from "./jobs/index.ts";
-import { createDefaultJobRegistry } from "./jobs/index.ts";
+import type { JobCatalog } from "./jobs.ts";
+import { createJobCatalog } from "./jobs.ts";
 import { McpHub } from "./mcp/hub.ts";
 import { MediaProcessor } from "./media/processor.ts";
 import { ScheduleRunner } from "./scheduler/runner.ts";
@@ -58,7 +58,7 @@ export class BerryApp {
   public readonly services: AgentServices;
   public readonly scheduler: ScheduleRunner;
   public readonly guildAutomation: GuildAutomationRunner;
-  public readonly jobs: JobRegistry;
+  public readonly jobs: JobCatalog;
   public readonly worker: JobWorker;
   public readonly auth: AdminAuthService;
   public settings: RuntimeSettings;
@@ -66,62 +66,125 @@ export class BerryApp {
   #server: Server | null = null;
   #logger = new Logger("berry");
 
-  private constructor(options: {
-    env: EnvConfig;
-    events: EventBus;
-    logs: LogHub;
-    store: Store;
-    settings: RuntimeSettings;
-    gateway: MessageGatewayClient;
-    media: MediaProcessor;
-    avatars: AvatarCache;
-    directory: IdentityDirectory;
-    guild: GuildInternalClient;
-    bunko: BunkoClient;
-    bunkoMentions: BunkoMentionNotifications;
-    shortlink: ShortLinkClient;
-    mcp: McpHub;
-    classifier: SmallModelClassifier;
-    gate: MessageGate;
-    gatewayEvents: GatewayEventSubscriber;
-    subagents: SubagentRegistry;
-    mainTools: ToolRegistry;
-    agent: BerryAgent;
-    social: SocialDistiller;
-    services: AgentServices;
-    scheduler: ScheduleRunner;
-    guildAutomation: GuildAutomationRunner;
-    jobs: JobRegistry;
-    worker: JobWorker;
-    auth: AdminAuthService;
-  }) {
-    this.env = options.env;
-    this.events = options.events;
-    this.logs = options.logs;
-    this.store = options.store;
-    this.settings = options.settings;
-    this.gateway = options.gateway;
-    this.media = options.media;
-    this.avatars = options.avatars;
-    this.directory = options.directory;
-    this.guild = options.guild;
-    this.bunko = options.bunko;
-    this.bunkoMentions = options.bunkoMentions;
-    this.shortlink = options.shortlink;
-    this.mcp = options.mcp;
-    this.classifier = options.classifier;
-    this.gate = options.gate;
-    this.gatewayEvents = options.gatewayEvents;
-    this.subagents = options.subagents;
-    this.mainTools = options.mainTools;
-    this.agent = options.agent;
-    this.social = options.social;
-    this.services = options.services;
-    this.scheduler = options.scheduler;
-    this.guildAutomation = options.guildAutomation;
-    this.jobs = options.jobs;
-    this.worker = options.worker;
-    this.auth = options.auth;
+  private constructor(
+    env: EnvConfig,
+    events: EventBus,
+    logs: LogHub,
+    store: Store,
+    settings: RuntimeSettings,
+  ) {
+    this.env = env;
+    this.events = events;
+    this.logs = logs;
+    this.store = store;
+    this.settings = settings;
+
+    const getSettings = () => this.settings;
+    const wakeWorker = () => this.worker.wake();
+
+    this.gateway = new MessageGatewayClient(env, store, { getSettings });
+    this.avatars = new AvatarCache(store);
+    this.directory = new IdentityDirectory(env);
+    this.guild = new GuildInternalClient(env);
+    this.bunko = new BunkoClient(env);
+    this.bunkoMentions = new BunkoMentionNotifications(
+      env,
+      this.bunko,
+      store,
+      this.directory,
+      this.gateway,
+      getSettings,
+    );
+    this.shortlink = new ShortLinkClient(env.shortlinkOrigin);
+    this.mcp = new McpHub();
+    this.classifier = new SmallModelClassifier(store);
+    this.media = new MediaProcessor(store, this.gateway, getSettings);
+
+    logs.setSecretProvider(() => [
+      env.gatewayToken,
+      env.guildInternalToken,
+      env.bunkoApiKey,
+      env.bunkoNotificationToken,
+      env.oidcClientSecret,
+      env.keycloakClientSecret,
+      this.settings.mainModel.apiKey,
+      this.settings.gateModel.apiKey,
+      this.settings.media.visionApiKey,
+      this.settings.media.audioApiKey,
+    ]);
+
+    this.services = {
+      store,
+      gateway: this.gateway,
+      media: this.media,
+      bunko: this.bunko,
+      shortlink: this.shortlink,
+      directory: this.directory,
+      guild: this.guild,
+      mcp: this.mcp,
+      getSettings,
+      wakeWorker,
+    };
+
+    this.subagents = createDefaultSubagentRegistry();
+    this.mainTools = createDefaultMainToolRegistry(this.subagents);
+    this.agent = new BerryAgent(this.services, {
+      subagents: this.subagents,
+      mainTools: this.mainTools,
+    });
+    this.social = new SocialDistiller(
+      store,
+      this.directory,
+      this.gateway,
+      getSettings,
+    );
+    this.gate = new MessageGate(
+      store,
+      this.classifier,
+      this.gateway,
+      this.media,
+      this.directory,
+      getSettings,
+      wakeWorker,
+    );
+    this.gatewayEvents = new GatewayEventSubscriber(
+      env,
+      store,
+      this.gateway,
+      this.gate,
+      this.media,
+      getSettings,
+      () => {
+        this.gateway.clearLoginInfoCache();
+        void this.gateway.backfillEmptyChatTitles().catch(() => {});
+      },
+    );
+    this.scheduler = new ScheduleRunner(
+      this.services,
+      this.subagents,
+      wakeWorker,
+    );
+    this.guildAutomation = new GuildAutomationRunner(
+      env,
+      this.guild,
+      store,
+      this.directory,
+      this.gateway,
+      this.bunko,
+      this.shortlink,
+      getSettings,
+    );
+    this.jobs = createJobCatalog({
+      gate: this.gate,
+      agent: this.agent,
+      social: this.social,
+      subagents: this.subagents,
+      services: this.services,
+      scheduler: this.scheduler,
+      guildAutomation: this.guildAutomation,
+    });
+    this.worker = new JobWorker(store, this.jobs);
+    this.auth = new AdminAuthService(env, store);
   }
 
   public static async create(
@@ -135,151 +198,15 @@ export class BerryApp {
 
     await store.jobs.recoverOnStartup();
 
-    let instanceRef: BerryApp | null = null;
-    const getSettings = () => (instanceRef ? instanceRef.settings : settings);
-
-    const gateway = new MessageGatewayClient(env, store, { getSettings });
-    const avatars = new AvatarCache(store);
-    const directory = new IdentityDirectory(env);
-    const guild = new GuildInternalClient(env);
-    const bunko = new BunkoClient(env);
-    const bunkoMentions = new BunkoMentionNotifications(
-      env,
-      bunko,
-      store,
-      directory,
-      gateway,
-      getSettings,
-    );
-    const shortlink = new ShortLinkClient(env.shortlinkOrigin);
-    const mcp = new McpHub();
-    const classifier = new SmallModelClassifier(store);
-
-    logs.setSecretProvider(() => {
-      const current = getSettings();
-
-      return [
-        env.gatewayToken,
-        env.guildInternalToken,
-        env.bunkoApiKey,
-        env.bunkoNotificationToken,
-        env.oidcClientSecret,
-        env.keycloakClientSecret,
-        current.mainModel.apiKey,
-        current.gateModel.apiKey,
-        current.media.visionApiKey,
-        current.media.audioApiKey,
-      ];
-    });
-
-    let workerRef: JobWorker;
-
-    const media = new MediaProcessor(store, gateway, getSettings);
-    const services: AgentServices = {
-      store,
-      gateway,
-      media,
-      bunko,
-      shortlink,
-      directory,
-      guild,
-      mcp,
-      getSettings,
-      wakeWorker: () => workerRef.wake(),
-    };
-
-    const subagents = createDefaultSubagentRegistry();
-    const mainTools = createDefaultMainToolRegistry(subagents);
-    const agent = new BerryAgent(services, { subagents, mainTools });
-    const social = new SocialDistiller(store, directory, gateway, getSettings);
-
-    const gate = new MessageGate(
-      store,
-      classifier,
-      gateway,
-      media,
-      directory,
-      getSettings,
-      () => workerRef.wake(),
-    );
-    const gatewayEvents = new GatewayEventSubscriber(
-      env,
-      store,
-      gateway,
-      gate,
-      media,
-      getSettings,
-      () => {
-        gateway.clearLoginInfoCache();
-        void gateway.backfillEmptyChatTitles().catch(() => {});
-      },
-    );
-    const scheduler = new ScheduleRunner(services, subagents, () =>
-      workerRef.wake(),
-    );
-    const guildAutomation = new GuildAutomationRunner(
-      env,
-      guild,
-      store,
-      directory,
-      gateway,
-      bunko,
-      shortlink,
-      getSettings,
-    );
-
-    const jobs = createDefaultJobRegistry({
-      gate,
-      agent,
-      social,
-      subagents,
-      services,
-      scheduler,
-      guildAutomation,
-    });
-
-    workerRef = new JobWorker(store, jobs);
-    const auth = new AdminAuthService(env, store);
-
-    const instance = new BerryApp({
-      env,
-      events,
-      logs,
-      store,
-      settings,
-      gateway,
-      media,
-      avatars,
-      directory,
-      guild,
-      bunko,
-      bunkoMentions,
-      shortlink,
-      mcp,
-      classifier,
-      gate,
-      gatewayEvents,
-      subagents,
-      mainTools,
-      agent,
-      social,
-      services,
-      scheduler,
-      guildAutomation,
-      jobs,
-      worker: workerRef,
-      auth,
-    });
-
-    instanceRef = instance;
+    const instance = new BerryApp(env, events, logs, store, settings);
 
     if (options.startBackground !== false) {
-      await mcp.sync(settings.mcpServers);
-      gatewayEvents.start();
-      workerRef.start();
-      scheduler.start();
-      guildAutomation.start();
-      bunkoMentions.start();
+      await instance.mcp.sync(settings.mcpServers);
+      instance.gatewayEvents.start();
+      instance.worker.start();
+      instance.scheduler.start();
+      instance.guildAutomation.start();
+      instance.bunkoMentions.start();
     }
 
     return instance;
@@ -298,8 +225,9 @@ export class BerryApp {
   public async listen(
     webDistDir = resolve(import.meta.dirname, "../dist/web"),
   ): Promise<{ port: number; url: string }> {
-    const httpApp = createHttpApp(this, webDistDir);
-    const server = createServer(toNodeListener(httpApp));
+    const server = createServer(
+      toNodeListener(createHttpApp(this, webDistDir)),
+    );
 
     await new Promise<void>((_resolve, _reject) => {
       server.once("error", _reject);

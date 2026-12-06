@@ -1,5 +1,5 @@
 import type { Ref } from "vue";
-import { onMounted, onUnmounted, ref, watch } from "vue";
+import { onMounted, onUnmounted, ref } from "vue";
 
 export type AdminEventType =
   | "gate_decision"
@@ -99,7 +99,6 @@ export function useEventStream(
   options: { onReconnect?: ReconnectHandler } = {},
 ) {
   const paused = ref(false);
-
   const wrapped: EventHandler = (type, data) => {
     if (!paused.value) {
       onEvent(type, data);
@@ -116,7 +115,6 @@ export function useEventStream(
 
   onMounted(() => {
     listeners.add(wrapped);
-
     if (wrappedReconnect) {
       reconnectListeners.add(wrappedReconnect);
     }
@@ -126,7 +124,6 @@ export function useEventStream(
 
   onUnmounted(() => {
     listeners.delete(wrapped);
-
     if (wrappedReconnect) {
       reconnectListeners.delete(wrappedReconnect);
     }
@@ -134,11 +131,13 @@ export function useEventStream(
     maybeCloseSharedSource();
   });
 
-  function togglePause() {
-    paused.value = !paused.value;
-  }
-
-  return { connected: sharedConnected, paused, togglePause };
+  return {
+    connected: sharedConnected,
+    paused,
+    togglePause: () => {
+      paused.value = !paused.value;
+    },
+  };
 }
 
 export function useLiveRefresh(options: {
@@ -180,7 +179,6 @@ export function useLiveRefresh(options: {
       await options.refresh();
     } finally {
       running = false;
-
       if (pendingAfterRun && isActive()) {
         pendingAfterRun = false;
         schedule();
@@ -213,15 +211,13 @@ export function useLiveRefresh(options: {
 
   useEventStream(
     (type, data) => {
-      if (!eventSet.has(type) || !isActive()) {
-        return;
+      if (
+        eventSet.has(type) &&
+        isActive() &&
+        (!options.match || options.match(type, data))
+      ) {
+        schedule();
       }
-
-      if (options.match && !options.match(type, data)) {
-        return;
-      }
-
-      schedule();
     },
     {
       onReconnect:
@@ -237,49 +233,9 @@ export function useLiveRefresh(options: {
 
   onUnmounted(() => {
     unmounted = true;
-
     if (timer) {
       clearTimeout(timer);
       timer = null;
     }
   });
-}
-
-export function useLiveClock(active: () => boolean, intervalMs = 1000) {
-  const now = ref(Date.now());
-  let timer: ReturnType<typeof setInterval> | null = null;
-
-  function stop() {
-    if (timer) {
-      clearInterval(timer);
-      timer = null;
-    }
-  }
-
-  function start() {
-    if (timer) {
-      return;
-    }
-
-    now.value = Date.now();
-    timer = setInterval(() => {
-      now.value = Date.now();
-    }, intervalMs);
-  }
-
-  watch(
-    active,
-    (isOn) => {
-      if (isOn) {
-        start();
-      } else {
-        stop();
-      }
-    },
-    { immediate: true },
-  );
-
-  onUnmounted(stop);
-
-  return now;
 }

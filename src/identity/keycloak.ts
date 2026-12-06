@@ -22,14 +22,6 @@ export interface DirectoryLookupOptions {
   fresh?: boolean;
 }
 
-const POSITIVE_TTL_MS = 60 * 1000;
-const NEGATIVE_TTL_MS = 30 * 1000;
-const MAX_CACHE_SIZE = 2000;
-
-interface CachedDirectoryUser {
-  user: DirectoryUser | null;
-}
-
 interface KeycloakUserRaw {
   id: string;
   username?: string;
@@ -38,6 +30,10 @@ interface KeycloakUserRaw {
   enabled?: boolean;
   attributes?: Record<string, string[]>;
 }
+
+const POSITIVE_TTL_MS = 60 * 1000;
+const NEGATIVE_TTL_MS = 30 * 1000;
+const SEARCH_HYDRATE_CONCURRENCY = 5;
 
 export class IdentityDirectory {
   #adminUrl: string;
@@ -49,13 +45,14 @@ export class IdentityDirectory {
   #logger = new Logger("identity:keycloak");
   #token = "";
   #tokenExpiresAt = 0;
-  #bySubject = new LRUCache<string, CachedDirectoryUser>({
-    max: MAX_CACHE_SIZE,
+  #inFlight = new Map<string, Promise<unknown>>();
+  #bySubject = new LRUCache<string, { user: DirectoryUser | null }>({
+    max: 2000,
     ttl: POSITIVE_TTL_MS,
   });
 
-  #byQQ = new LRUCache<string, CachedDirectoryUser>({
-    max: MAX_CACHE_SIZE,
+  #byQQ = new LRUCache<string, { user: DirectoryUser | null }>({
+    max: 2000,
     ttl: POSITIVE_TTL_MS,
   });
 
@@ -109,34 +106,32 @@ export class IdentityDirectory {
       }
     }
 
-    const res = await this.#adminGet<KeycloakUserRaw>(
-      `/users/${encodeURIComponent(subject)}`,
-    );
+    return this.#dedup(`sub:${subject}`, options?.fresh, async () => {
+      const res = await this.#adminGet<KeycloakUserRaw>(
+        `/users/${encodeURIComponent(subject)}`,
+      );
 
-    if (res.status === 404) {
-      this.#bySubject.set(subject, { user: null }, { ttl: NEGATIVE_TTL_MS });
+      if (res.status === 404) {
+        this.#cacheUser(this.#bySubject, subject, null);
 
-      return null;
-    }
+        return null;
+      }
 
-    if (!res.ok || !res._data) {
-      throw new Error(`Keycloak user lookup failed: HTTP ${res.status}`);
-    }
+      if (!res.ok || !res._data) {
+        throw new Error(`Keycloak user lookup failed: HTTP ${res.status}`);
+      }
 
-    const resolved =
-      res._data.enabled === false ? null : await this.#hydrateUser(res._data);
+      const resolved =
+        res._data.enabled === false ? null : await this.#hydrateUser(res._data);
 
-    this.#bySubject.set(
-      subject,
-      { user: resolved },
-      { ttl: resolved ? POSITIVE_TTL_MS : NEGATIVE_TTL_MS },
-    );
-    if (options?.fresh && resolved?.qq) {
-      // Invalidate QQ cache without bypassing byQQ()'s duplicate-binding check.
-      this.#byQQ.delete(resolved.qq);
-    }
+      this.#cacheUser(this.#bySubject, subject, resolved);
+      if (options?.fresh && resolved?.qq) {
+        // Invalidate QQ cache without bypassing byQQ()'s duplicate-binding check.
+        this.#byQQ.delete(resolved.qq);
+      }
 
-    return resolved;
+      return resolved;
+    });
   }
 
   public async byQQ(
@@ -157,50 +152,43 @@ export class IdentityDirectory {
       }
     }
 
-    const res = await this.#adminGet<KeycloakUserRaw[]>("/users", {
-      q: `${this.#qqAttr}:${clean}`,
-      exact: "true",
-      max: 5,
+    return this.#dedup(`qq:${clean}`, options?.fresh, async () => {
+      const res = await this.#adminGet<KeycloakUserRaw[]>("/users", {
+        q: `${this.#qqAttr}:${clean}`,
+        exact: "true",
+        max: 5,
+      });
+
+      if (!res.ok) {
+        throw new Error(`Keycloak QQ lookup failed: HTTP ${res.status}`);
+      }
+
+      const matchedRaws = (res._data ?? []).filter(
+        (raw) => raw.enabled !== false && this.#extractQQ(raw) === clean,
+      );
+
+      if (matchedRaws.length > 1) {
+        this.#logger.warn(
+          "Ambiguous Keycloak QQ binding; refusing identity resolution",
+          { matchCount: matchedRaws.length },
+        );
+        this.#cacheUser(this.#byQQ, clean, null);
+
+        return null;
+      }
+
+      const matched =
+        matchedRaws.length === 1
+          ? await this.#hydrateUser(matchedRaws[0]!)
+          : null;
+
+      this.#cacheUser(this.#byQQ, clean, matched);
+      if (matched) {
+        this.#cacheUser(this.#bySubject, matched.subject, matched);
+      }
+
+      return matched;
     });
-
-    if (!res.ok) {
-      throw new Error(`Keycloak QQ lookup failed: HTTP ${res.status}`);
-    }
-
-    const candidates = res._data ?? [];
-    const matchedRaws = candidates.filter(
-      (raw) => raw.enabled !== false && this.#extractQQ(raw) === clean,
-    );
-
-    if (matchedRaws.length > 1) {
-      this.#logger.warn(
-        "Ambiguous Keycloak QQ binding; refusing identity resolution",
-        { matchCount: matchedRaws.length },
-      );
-      this.#byQQ.set(clean, { user: null }, { ttl: NEGATIVE_TTL_MS });
-
-      return null;
-    }
-
-    const matched =
-      matchedRaws.length === 1
-        ? await this.#hydrateUser(matchedRaws[0]!)
-        : null;
-
-    this.#byQQ.set(
-      clean,
-      { user: matched },
-      { ttl: matched ? POSITIVE_TTL_MS : NEGATIVE_TTL_MS },
-    );
-    if (matched) {
-      this.#bySubject.set(
-        matched.subject,
-        { user: matched },
-        { ttl: POSITIVE_TTL_MS },
-      );
-    }
-
-    return matched;
   }
 
   public async searchMembers(
@@ -230,26 +218,63 @@ export class IdentityDirectory {
       throw new Error(`Keycloak member search failed: HTTP ${res.status}`);
     }
 
-    const rows = res._data ?? [];
+    const enabledRows = (res._data ?? []).filter(
+      (raw) => raw.enabled !== false,
+    );
     const users: DirectoryUser[] = [];
 
-    for (const raw of rows) {
-      if (raw.enabled === false) {
-        continue;
+    for (let i = 0; i < enabledRows.length; i += SEARCH_HYDRATE_CONCURRENCY) {
+      const batch = await Promise.all(
+        enabledRows
+          .slice(i, i + SEARCH_HYDRATE_CONCURRENCY)
+          .map((raw) => this.#hydrateUser(raw)),
+      );
+
+      for (const user of batch) {
+        this.#cacheUser(this.#bySubject, user.subject, user);
+        if (user.qq) {
+          this.#byQQ.delete(user.qq);
+        }
+
+        users.push(user);
       }
-
-      const user = await this.#hydrateUser(raw);
-
-      this.#bySubject.set(user.subject, { user }, { ttl: POSITIVE_TTL_MS });
-      if (user.qq) {
-        // Invalidate QQ cache without bypassing byQQ()'s duplicate-binding check.
-        this.#byQQ.delete(user.qq);
-      }
-
-      users.push(user);
     }
 
     return users;
+  }
+
+  #cacheUser(
+    cache: LRUCache<string, { user: DirectoryUser | null }>,
+    key: string,
+    user: DirectoryUser | null,
+  ): void {
+    cache.set(key, { user }, { ttl: user ? POSITIVE_TTL_MS : NEGATIVE_TTL_MS });
+  }
+
+  #dedup<T>(
+    key: string,
+    bypass: boolean | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (!bypass) {
+      const existing = this.#inFlight.get(key) as Promise<T> | undefined;
+
+      if (existing) {
+        return existing;
+      }
+    }
+
+    const task = fn().finally(() => {
+      if (this.#inFlight.get(key) === task) {
+        this.#inFlight.delete(key);
+      }
+    });
+
+    if (!bypass) {
+      this.#inFlight.set(key, task);
+    }
+
+    return task;
   }
 
   async #hydrateUser(raw: KeycloakUserRaw): Promise<DirectoryUser> {
@@ -269,17 +294,15 @@ export class IdentityDirectory {
       );
     }
 
-    const roles = rolesRes._data.map((r) => r.name);
     const groups =
       groupsRes?.ok && Array.isArray(groupsRes._data)
         ? groupsRes._data
             .map((g) => g.name?.trim() || g.path?.trim().replace(/^\/+/, ""))
             .filter((name): name is string => Boolean(name))
         : [];
-
     const fullName = [raw.firstName, raw.lastName]
-      .filter((part): part is string => Boolean(part?.trim()))
-      .map((part) => part.trim())
+      .map((part) => part?.trim())
+      .filter(Boolean)
       .join(" ");
 
     return {
@@ -290,7 +313,7 @@ export class IdentityDirectory {
       qq: this.#extractQQ(raw),
       enabled: raw.enabled !== false,
       groups,
-      permissions: permissionsFromRoles(roles),
+      permissions: permissionsFromRoles(rolesRes._data.map((r) => r.name)),
     };
   }
 
@@ -306,49 +329,49 @@ export class IdentityDirectory {
     return /^\d+$/.test(text) ? text : null;
   }
 
-  async #accessToken(): Promise<string> {
-    const now = Date.now();
-
-    if (this.#token && now < this.#tokenExpiresAt) {
-      return this.#token;
+  #accessToken(): Promise<string> {
+    if (this.#token && Date.now() < this.#tokenExpiresAt) {
+      return Promise.resolve(this.#token);
     }
 
-    const credentials = Buffer.from(
-      `${this.#clientId}:${this.#clientSecret}`,
-    ).toString("base64");
-    let body: { access_token: string; expires_in?: number };
+    return this.#dedup("token", false, async () => {
+      const credentials = Buffer.from(
+        `${this.#clientId}:${this.#clientSecret}`,
+      ).toString("base64");
+      let body: { access_token: string; expires_in?: number };
 
-    try {
-      body = await ofetch<{ access_token: string; expires_in?: number }>(
-        this.#tokenUrl,
-        {
-          method: "POST",
-          timeout: 10_000,
-          retry: 0,
-          headers: {
-            "Authorization": `Basic ${credentials}`,
-            "Content-Type": "application/x-www-form-urlencoded",
+      try {
+        body = await ofetch<{ access_token: string; expires_in?: number }>(
+          this.#tokenUrl,
+          {
+            method: "POST",
+            timeout: 10_000,
+            retry: 0,
+            headers: {
+              "Authorization": `Basic ${credentials}`,
+              "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body: new URLSearchParams({ grant_type: "client_credentials" }),
           },
-          body: new URLSearchParams({ grant_type: "client_credentials" }),
-        },
-      );
-    } catch (error) {
-      if (error instanceof FetchError && error.statusCode) {
-        throw new Error(
-          `Keycloak token request failed: HTTP ${error.statusCode}`,
         );
+      } catch (error) {
+        if (error instanceof FetchError && error.statusCode) {
+          throw new Error(
+            `Keycloak token request failed: HTTP ${error.statusCode}`,
+          );
+        }
+
+        throw error;
       }
 
-      throw error;
-    }
+      const ttlSec = Math.max(30, body.expires_in ?? 60);
 
-    const ttlSec = Math.max(30, body.expires_in ?? 60);
+      this.#token = body.access_token;
+      this.#tokenExpiresAt =
+        Date.now() + (ttlSec - Math.min(30, Math.floor(ttlSec / 2))) * 1000;
 
-    this.#token = body.access_token;
-    this.#tokenExpiresAt =
-      now + (ttlSec - Math.min(30, Math.floor(ttlSec / 2))) * 1000;
-
-    return this.#token;
+      return this.#token;
+    });
   }
 
   async #adminGet<T>(

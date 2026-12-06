@@ -14,32 +14,41 @@ import { computed, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 
 import { apiFetch } from "../api/client.ts";
-import { useChatOptions } from "../composables/useChatOptions.ts";
 import { useLiveRefresh } from "../composables/useEventStream.ts";
-import type { LlmCallRow } from "../utils/ai.ts";
-import {
-  parseDialogUnits,
-  parseGateDecisionsFromResponse,
-  parseSubagentOutput,
-  purposeMeta,
-} from "../utils/ai.ts";
+import { purposeMeta } from "../utils/ai.ts";
 import { formatBytes, formatPercent, formatTime } from "../utils/format.ts";
 
-interface McpStatus {
-  name: string;
-  transport: string;
-  connected: boolean;
-  toolCount: number;
-  error?: string;
+interface OverviewCallSummary {
+  id: number;
+  purpose: string;
+  model: string;
+  chatKey: string | null;
+  status: "ok" | "error";
+  durationMs: number;
+  error: string | null;
+  toolNames: string[];
+  summary: string;
+  createdAt: number;
+}
+
+interface OverviewDeliverySummary {
+  id: number;
+  chatKey: string;
+  chatTitle: string;
+  kind: string;
+  status: "queued" | "retrying" | "sent" | "failed";
+  error: string | null;
+  summary: string;
+  updatedAt: number;
 }
 
 interface OverviewResponse {
   workerRunning: boolean;
   botPaused: boolean;
-  botQQ: string;
-  gatewayHealth: { configured: boolean; reachable: boolean; error?: string };
+  gatewayHealth: { configured: boolean; reachable: boolean };
   gatewayStreamConnected: boolean;
   pendingJobs: number;
+  failedJobs: number;
   gate24h: { reply: number; memory: number; ignore: number };
   chatCount: number;
   activeChatCount: number;
@@ -56,91 +65,148 @@ interface OverviewResponse {
   bunkoConfigured: boolean;
   bunkoWorkspaceUrl: string;
   keycloakConfigured: boolean;
-  mcpServers: McpStatus[];
+  mcpServers: { connected: boolean }[];
   storage: {
     dbBytes: number;
-    tables: {
-      messages: number;
-      deliveries: number;
-      llmUsage: number;
-    };
+    tables: { messages: number; deliveries: number; llmUsage: number };
   };
-}
-
-interface JobRow {
-  id: number;
-  kind: string;
-  chatKey: string;
-  state: "pending" | "running" | "done" | "failed";
-  lastError: string | null;
-  updatedAt: number;
-}
-
-interface DeliveryRow {
-  id: number;
-  chatKey: string;
-  kind: string;
-  payload: Record<string, unknown>;
-  status: "queued" | "retrying" | "sent" | "failed";
-  error: string | null;
-  updatedAt: number;
+  recentCalls: OverviewCallSummary[];
+  recentDeliveries: OverviewDeliverySummary[];
 }
 
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
-const { chatTitle } = useChatOptions();
-
-const RECENT_FEED_LIMIT = 8;
 
 const loading = ref(false);
 const retryingAll = ref(false);
 const overview = ref<OverviewResponse | null>(null);
-const recentCalls = ref<LlmCallRow[]>([]);
-const recentDeliveries = ref<DeliveryRow[]>([]);
-const jobs = ref<JobRow[]>([]);
 
-const gateTotal24h = computed(() => {
-  if (!overview.value) {
-    return 0;
+const deliveryStatusLabel: Record<
+  OverviewDeliverySummary["status"],
+  { text: string; type: "default" | "warning" | "success" | "error" }
+> = {
+  queued: { text: "待投递", type: "default" },
+  retrying: { text: "重试中", type: "warning" },
+  sent: { text: "已送达", type: "success" },
+  failed: { text: "失败", type: "error" },
+};
+
+const metricCards = computed(() => {
+  const ov = overview.value;
+
+  if (!ov) {
+    return [];
   }
 
-  const g = overview.value.gate24h;
+  const gateTotal = ov.gate24h.reply + ov.gate24h.memory + ov.gate24h.ignore;
+  const failedDeliveries = ov.recentDeliveries.filter(
+    (d) => d.status === "failed",
+  ).length;
 
-  return g.reply + g.memory + g.ignore;
+  return [
+    {
+      label: "今日 AI 调用",
+      value: `${ov.todayUsage.calls} 次 / ${ov.todayUsage.totalTokens.toLocaleString()} tok`,
+      sub: `入 ${ov.todayUsage.inputTokens.toLocaleString()}（缓 ${formatPercent(ov.todayUsage.cachedInputTokens, ov.todayUsage.inputTokens)}） / 出 ${ov.todayUsage.outputTokens.toLocaleString()}`,
+      to: "/ai?tab=usage",
+    },
+    {
+      label: "24 小时分流",
+      value: `${ov.gate24h.reply} / ${ov.gate24h.memory} / ${ov.gate24h.ignore}`,
+      sub: `回复放行率 ${formatPercent(ov.gate24h.reply, gateTotal)}`,
+      to: "/ai?scope=all&purpose=gate",
+    },
+    {
+      label: "启用会话",
+      value: `${ov.activeChatCount} / ${ov.chatCount}`,
+      sub: ov.botPaused ? "自动应答已暂停" : "自动应答运行中",
+      to: "/chats",
+    },
+    {
+      label: "后台任务",
+      value: `待处理 ${ov.pendingJobs}`,
+      errorSuffix: ov.failedJobs > 0 ? `/ 失败 ${ov.failedJobs}` : "",
+      sub: `调度器${ov.workerRunning ? "运行中" : "已停止"}`,
+      to: ov.failedJobs > 0 ? "/ai?scope=error" : "/ai",
+    },
+    {
+      label: "出站投递",
+      value: `${ov.storage.tables.deliveries} 条`,
+      sub:
+        failedDeliveries > 0
+          ? `近期失败 ${failedDeliveries} 条`
+          : "近期投递正常",
+      to: failedDeliveries > 0 ? "/ai?scope=error" : "/ai",
+    },
+    {
+      label: "SQLite 存储",
+      value: formatBytes(ov.storage.dbBytes),
+      sub: `消息 ${ov.storage.tables.messages.toLocaleString()} 条 · 调用 ${ov.storage.tables.llmUsage.toLocaleString()} 次`,
+      to: "/settings?tab=storage",
+    },
+  ];
 });
 
-const connectedMcpCount = computed(
-  () => overview.value?.mcpServers.filter((s) => s.connected).length ?? 0,
-);
+const statusTags = computed(() => {
+  const ov = overview.value;
 
-const failedJobCount = computed(
-  () => jobs.value.filter((j) => j.state === "failed").length,
-);
+  if (!ov) {
+    return [];
+  }
 
-const failedDeliveryCount = computed(
-  () => recentDeliveries.value.filter((d) => d.status === "failed").length,
-);
+  const connectedMcp = ov.mcpServers.filter((s) => s.connected).length;
+
+  return [
+    {
+      text: `Message Gateway：${ov.gatewayHealth.reachable ? "在线" : ov.gatewayHealth.configured ? "不可达" : "未配置"}`,
+      type: ov.gatewayHealth.reachable
+        ? ("success" as const)
+        : ("warning" as const),
+      to: "/logs",
+    },
+    {
+      text: `网关事件流：${ov.gatewayStreamConnected ? "已连接" : "未连接"}`,
+      type: ov.gatewayStreamConnected
+        ? ("success" as const)
+        : ("default" as const),
+      to: "/logs",
+    },
+    {
+      text: `公会接口：${ov.guildApiConfigured ? "已配置" : "未配置"}`,
+      type: ov.guildApiConfigured ? ("success" as const) : ("default" as const),
+      to: "/settings?tab=guild",
+    },
+    {
+      text: `公会事件流：${ov.guildStreamConnected ? "已连接" : "未连接"}`,
+      type: ov.guildStreamConnected
+        ? ("success" as const)
+        : ("default" as const),
+      to: "/settings?tab=guild",
+    },
+    {
+      text: `Bunko 云文档：${ov.bunkoConfigured ? "已接入" : "未配置"}`,
+      type: ov.bunkoConfigured ? ("success" as const) : ("default" as const),
+      to: "/settings?tab=digest",
+    },
+    {
+      text: `Keycloak 目录：${ov.keycloakConfigured ? "已配置" : "未配置"}`,
+      type: ov.keycloakConfigured ? ("success" as const) : ("default" as const),
+      to: "/settings?tab=bot",
+    },
+    {
+      text: `MCP 服务：${connectedMcp} / ${ov.mcpServers.length} 在线`,
+      type: connectedMcp > 0 ? ("info" as const) : ("default" as const),
+      to: "/settings?tab=mcp",
+    },
+  ];
+});
 
 async function loadAll() {
   loading.value = true;
 
   try {
-    const [ov, callRes, delRes, jobRes] = await Promise.all([
-      apiFetch<OverviewResponse>("/api/admin/overview"),
-      apiFetch<{ items: LlmCallRow[] }>(
-        `/api/admin/llm-calls?limit=${RECENT_FEED_LIMIT}`,
-      ),
-      apiFetch<{ items: DeliveryRow[] }>(
-        `/api/admin/deliveries?limit=${RECENT_FEED_LIMIT}`,
-      ),
-      apiFetch<{ items: JobRow[] }>("/api/admin/jobs?limit=30"),
-    ]);
-
-    overview.value = ov;
-    recentCalls.value = callRes.items.slice(0, RECENT_FEED_LIMIT);
-    recentDeliveries.value = delRes.items.slice(0, RECENT_FEED_LIMIT);
-    jobs.value = jobRes.items;
+    overview.value = await apiFetch<OverviewResponse>("/api/admin/overview");
   } catch (err) {
     message.error(err instanceof Error ? err.message : "加载概览数据失败");
   } finally {
@@ -166,7 +232,7 @@ async function handleRetryAllFailed() {
   }
 }
 
-function openCallTrace(call: LlmCallRow) {
+function openCallTrace(call: OverviewCallSummary) {
   const query: Record<string, string> = {
     scope: call.status === "error" ? "error" : "all",
   };
@@ -182,7 +248,7 @@ function openCallTrace(call: LlmCallRow) {
   void router.push({ path: "/ai", query });
 }
 
-function openDeliveryTrace(item: DeliveryRow) {
+function openDeliveryTrace(item: OverviewDeliverySummary) {
   const query: Record<string, string> = {};
 
   if (item.chatKey) {
@@ -196,131 +262,9 @@ function openDeliveryTrace(item: DeliveryRow) {
   void router.push({ path: "/ai", query });
 }
 
-function summarizePayload(
-  payload: Record<string, unknown>,
-  kind: string,
-): string {
-  if (kind === "qq_reply") {
-    return typeof payload.text === "string" ? payload.text : "";
-  }
-
-  if (kind === "qq_forward") {
-    const title =
-      typeof payload.title === "string" ? payload.title : "合并转发";
-    const items = Array.isArray(payload.items) ? payload.items.length : 0;
-
-    return `${title}（${items} 条）`;
-  }
-
-  if (kind === "qq_reaction") {
-    const verb = payload.remove ? "取消表情回应" : "表情回应";
-
-    return `${verb} #${String(payload.emojiId ?? "")}`;
-  }
-
-  if (kind === "qq_poke") {
-    return `戳了戳 ${String(payload.userId ?? "")}`;
-  }
-
-  if (kind === "qq_image") {
-    return typeof payload.stickerId === "number"
-      ? `发送表情包 #${payload.stickerId}`
-      : "发送图片";
-  }
-
-  return JSON.stringify(payload);
-}
-
-function summarizeCallOutput(call: LlmCallRow): string {
-  if (call.purpose === "dialog") {
-    const units = parseDialogUnits(call.responseText);
-
-    if (units) {
-      if (units.length === 0) {
-        return "静默（无需发言）";
-      }
-
-      const first = units[0];
-
-      if (first.kind === "qq_reply") {
-        return first.text?.replaceAll(/\s+/g, " ").trim() || "发送回复";
-      }
-
-      if (first.kind === "qq_reaction") {
-        return `${first.remove ? "取消表情" : "贴表情"} ${first.emojiId ?? ""}`.trim();
-      }
-
-      if (first.kind === "qq_poke") {
-        return first.userRef ? `戳了戳 ${first.userRef}` : "戳一戳";
-      }
-
-      if (first.kind === "qq_image") {
-        return first.stickerId ? `发送表情包 #${first.stickerId}` : "发送图片";
-      }
-
-      return `合并转发：${first.title ?? ""}`.trim();
-    }
-  }
-
-  if (call.purpose === "gate") {
-    const decisions = parseGateDecisionsFromResponse(call.responseText);
-
-    if (decisions && decisions.length > 0) {
-      const first = decisions[0];
-      const act =
-        first.action === "reply"
-          ? "回复"
-          : first.action === "memory"
-            ? "记忆"
-            : "忽略";
-
-      return `${act}：${first.reason ?? ""}`.trim();
-    }
-  }
-
-  if (call.purpose === "memory_update") {
-    return call.toolCalls.length > 0
-      ? `更新记忆（${call.toolCalls.length} 次操作）`
-      : "检查记忆，无需写入";
-  }
-
-  if (call.purpose.startsWith("subagent")) {
-    const sub = parseSubagentOutput(call.responseText);
-
-    if (sub?.brief) {
-      return sub.brief.replaceAll(/\s+/g, " ").trim();
-    }
-  }
-
-  const plain = (call.responseText ?? "")
-    .replaceAll(/\*\*([^*]+)\*\*/g, "$1")
-    .replaceAll(/\s+/g, " ")
-    .trim();
-
-  if (plain) {
-    return plain;
-  }
-
-  if (call.toolCalls.length > 0) {
-    return `调用工具：${call.toolCalls.map((t) => t.name).join("、")}`;
-  }
-
-  return call.chatKey ? chatTitle(call.chatKey) : "—";
-}
-
-const deliveryStatusLabel: Record<
-  DeliveryRow["status"],
-  { text: string; type: "default" | "warning" | "success" | "error" }
-> = {
-  queued: { text: "待投递", type: "default" },
-  retrying: { text: "重试中", type: "warning" },
-  sent: { text: "已送达", type: "success" },
-  failed: { text: "失败", type: "error" },
-};
-
 useLiveRefresh({
   events: ["job_update", "delivery_update", "gate_decision", "llm_call"],
-  debounceMs: 400,
+  debounceMs: 500,
   refresh: () => loadAll(),
 });
 
@@ -355,188 +299,37 @@ onMounted(() => {
 
     <div v-if="overview" class="metric-grid">
       <button
+        v-for="card in metricCards"
+        :key="card.label"
         class="metric-card"
         type="button"
-        @click="router.push('/ai?tab=usage')"
+        @click="router.push(card.to)"
       >
         <div class="metric-card-top">
-          <span class="metric-label">今日 AI 调用</span>
+          <span class="metric-label">{{ card.label }}</span>
           <ArrowRight class="metric-arrow" :size="13" />
         </div>
         <span class="metric-value">
-          {{ overview.todayUsage.calls }} 次 /
-          {{ overview.todayUsage.totalTokens.toLocaleString() }} tok
-        </span>
-        <span class="metric-sub">
-          入 {{ overview.todayUsage.inputTokens.toLocaleString() }}（缓
-          {{
-            formatPercent(
-              overview.todayUsage.cachedInputTokens,
-              overview.todayUsage.inputTokens,
-            )
-          }}） / 出 {{ overview.todayUsage.outputTokens.toLocaleString() }}
-        </span>
-      </button>
-
-      <button
-        class="metric-card"
-        type="button"
-        @click="router.push('/ai?scope=all&purpose=gate')"
-      >
-        <div class="metric-card-top">
-          <span class="metric-label">24 小时分流</span>
-          <ArrowRight class="metric-arrow" :size="13" />
-        </div>
-        <span class="metric-value">
-          {{ overview.gate24h.reply }} / {{ overview.gate24h.memory }} /
-          {{ overview.gate24h.ignore }}
-        </span>
-        <span class="metric-sub">
-          回复放行率 {{ formatPercent(overview.gate24h.reply, gateTotal24h) }}
-        </span>
-      </button>
-
-      <button class="metric-card" type="button" @click="router.push('/chats')">
-        <div class="metric-card-top">
-          <span class="metric-label">启用会话</span>
-          <ArrowRight class="metric-arrow" :size="13" />
-        </div>
-        <span class="metric-value">
-          {{ overview.activeChatCount }} / {{ overview.chatCount }}
-        </span>
-        <span class="metric-sub">
-          {{ overview.botPaused ? "自动应答已暂停" : "自动应答运行中" }}
-        </span>
-      </button>
-
-      <button
-        class="metric-card"
-        type="button"
-        @click="router.push(failedJobCount > 0 ? '/ai?scope=error' : '/ai')"
-      >
-        <div class="metric-card-top">
-          <span class="metric-label">后台任务</span>
-          <ArrowRight class="metric-arrow" :size="13" />
-        </div>
-        <span class="metric-value">
-          待处理 {{ overview.pendingJobs }}
-          <NText v-if="failedJobCount > 0" type="error">
-            / 失败 {{ failedJobCount }}
+          {{ card.value }}
+          <NText v-if="card.errorSuffix" type="error">
+            {{ card.errorSuffix }}
           </NText>
         </span>
-        <span class="metric-sub">
-          调度器{{ overview.workerRunning ? "运行中" : "已停止" }}
-        </span>
-      </button>
-
-      <button
-        class="metric-card"
-        type="button"
-        @click="
-          router.push(failedDeliveryCount > 0 ? '/ai?scope=error' : '/ai')
-        "
-      >
-        <div class="metric-card-top">
-          <span class="metric-label">出站投递</span>
-          <ArrowRight class="metric-arrow" :size="13" />
-        </div>
-        <span class="metric-value">
-          {{ overview.storage.tables.deliveries }} 条
-        </span>
-        <span class="metric-sub">
-          {{
-            failedDeliveryCount > 0
-              ? `近期失败 ${failedDeliveryCount} 条`
-              : "近期投递正常"
-          }}
-        </span>
-      </button>
-
-      <button
-        class="metric-card"
-        type="button"
-        @click="router.push('/settings?tab=storage')"
-      >
-        <div class="metric-card-top">
-          <span class="metric-label">SQLite 存储</span>
-          <ArrowRight class="metric-arrow" :size="13" />
-        </div>
-        <span class="metric-value">
-          {{ formatBytes(overview.storage.dbBytes) }}
-        </span>
-        <span class="metric-sub">
-          消息 {{ overview.storage.tables.messages.toLocaleString() }} 条 · 调用
-          {{ overview.storage.tables.llmUsage.toLocaleString() }} 次
-        </span>
+        <span class="metric-sub">{{ card.sub }}</span>
       </button>
     </div>
 
     <NCard v-if="overview" class="mb-md" size="small">
       <NSpace :size="8" wrap>
         <NTag
+          v-for="tag in statusTags"
+          :key="tag.text"
           class="status-link"
           size="small"
-          :type="overview.gatewayHealth.reachable ? 'success' : 'warning'"
-          @click="router.push('/logs?tab=logs')"
+          :type="tag.type"
+          @click="router.push(tag.to)"
         >
-          Message Gateway：{{
-            overview.gatewayHealth.reachable
-              ? "在线"
-              : overview.gatewayHealth.configured
-                ? "不可达"
-                : "未配置"
-          }}
-        </NTag>
-        <NTag
-          class="status-link"
-          size="small"
-          :type="overview.gatewayStreamConnected ? 'success' : 'default'"
-          @click="router.push('/logs?tab=logs')"
-        >
-          网关事件流：{{
-            overview.gatewayStreamConnected ? "已连接" : "未连接"
-          }}
-        </NTag>
-        <NTag
-          class="status-link"
-          size="small"
-          :type="overview.guildApiConfigured ? 'success' : 'default'"
-          @click="router.push('/settings?tab=guild')"
-        >
-          公会内部接口：{{ overview.guildApiConfigured ? "已配置" : "未配置" }}
-        </NTag>
-        <NTag
-          class="status-link"
-          size="small"
-          :type="overview.guildStreamConnected ? 'success' : 'default'"
-          @click="router.push('/settings?tab=guild')"
-        >
-          公会事件流：{{ overview.guildStreamConnected ? "已连接" : "未连接" }}
-        </NTag>
-        <NTag
-          class="status-link"
-          size="small"
-          :type="overview.bunkoConfigured ? 'success' : 'default'"
-          @click="router.push('/settings?tab=digest')"
-        >
-          Bunko 云文档：{{ overview.bunkoConfigured ? "已接入" : "未配置" }}
-        </NTag>
-        <NTag
-          class="status-link"
-          size="small"
-          :type="overview.keycloakConfigured ? 'success' : 'default'"
-          @click="router.push('/settings?tab=bot')"
-        >
-          Keycloak 目录：{{ overview.keycloakConfigured ? "已配置" : "未配置" }}
-        </NTag>
-        <NTag
-          class="status-link"
-          size="small"
-          :type="connectedMcpCount > 0 ? 'info' : 'default'"
-          @click="router.push('/settings?tab=mcp')"
-        >
-          MCP 服务：{{ connectedMcpCount }} /
-          {{ overview.mcpServers.length }} 在线
+          {{ tag.text }}
         </NTag>
         <NButton
           v-if="overview.guildPublicUrl"
@@ -550,7 +343,7 @@ onMounted(() => {
           <template #icon>
             <ExternalLink :size="12" />
           </template>
-          打开公会看板
+          公会看板
         </NButton>
         <NButton
           v-if="overview.bunkoWorkspaceUrl"
@@ -564,14 +357,18 @@ onMounted(() => {
           <template #icon>
             <ExternalLink :size="12" />
           </template>
-          打开 Bunko 云文档
+          Bunko 云文档
         </NButton>
       </NSpace>
     </NCard>
 
-    <NAlert v-if="failedJobCount > 0" class="mb-md" type="warning">
+    <NAlert
+      v-if="overview && overview.failedJobs > 0"
+      class="mb-md"
+      type="warning"
+    >
       <div class="feed-row-top">
-        <span>当前有 {{ failedJobCount }} 个后台任务执行失败。</span>
+        <span>当前有 {{ overview.failedJobs }} 个后台任务执行失败。</span>
         <NSpace :size="8">
           <NButton
             :loading="retryingAll"
@@ -596,7 +393,7 @@ onMounted(() => {
       </div>
     </NAlert>
 
-    <div class="overview-grid">
+    <div v-if="overview" class="overview-grid">
       <NCard size="small" title="最近 AI 调用">
         <template #header-extra>
           <NButton quaternary size="tiny" @click="router.push('/ai')">
@@ -608,14 +405,14 @@ onMounted(() => {
         </template>
 
         <NEmpty
-          v-if="recentCalls.length === 0"
+          v-if="overview.recentCalls.length === 0"
           class="py-empty"
           description="暂无 AI 调用记录"
         />
 
         <div v-else class="feed-list">
           <div
-            v-for="call in recentCalls"
+            v-for="call in overview.recentCalls"
             :key="call.id"
             class="feed-row feed-row-clickable"
             @click="openCallTrace(call)"
@@ -629,12 +426,12 @@ onMounted(() => {
                   失败
                 </NTag>
                 <NTag
-                  v-for="(tc, idx) in call.toolCalls.slice(0, 3)"
-                  :key="`${tc.name}-${idx}`"
+                  v-for="(name, idx) in call.toolNames"
+                  :key="`${name}-${idx}`"
                   size="tiny"
                   type="info"
                 >
-                  {{ tc.name }}
+                  {{ name }}
                 </NTag>
                 <span class="mono sub-note">{{ call.model }}</span>
               </div>
@@ -644,9 +441,7 @@ onMounted(() => {
             </div>
             <div class="feed-row-body">
               <NText v-if="call.error" type="error">{{ call.error }}</NText>
-              <template v-else>
-                {{ summarizeCallOutput(call) }}
-              </template>
+              <template v-else>{{ call.summary }}</template>
             </div>
           </div>
         </div>
@@ -663,14 +458,14 @@ onMounted(() => {
         </template>
 
         <NEmpty
-          v-if="recentDeliveries.length === 0"
+          v-if="overview.recentDeliveries.length === 0"
           class="py-empty"
           description="暂无出站记录"
         />
 
         <div v-else class="feed-list">
           <div
-            v-for="item in recentDeliveries"
+            v-for="item in overview.recentDeliveries"
             :key="item.id"
             class="feed-row feed-row-clickable"
             @click="openDeliveryTrace(item)"
@@ -680,7 +475,7 @@ onMounted(() => {
                 <NTag size="tiny" :type="deliveryStatusLabel[item.status].type">
                   {{ deliveryStatusLabel[item.status].text }}
                 </NTag>
-                <span class="sub-note">{{ chatTitle(item.chatKey) }}</span>
+                <span class="sub-note">{{ item.chatTitle }}</span>
               </div>
               <span class="tabular turn-time sub-note">
                 {{ formatTime(item.updatedAt) }}
@@ -688,9 +483,7 @@ onMounted(() => {
             </div>
             <div class="feed-row-body">
               <NText v-if="item.error" type="error">{{ item.error }}</NText>
-              <template v-else>
-                {{ summarizePayload(item.payload, item.kind) || "—" }}
-              </template>
+              <template v-else>{{ item.summary || "—" }}</template>
             </div>
           </div>
         </div>

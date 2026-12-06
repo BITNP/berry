@@ -12,8 +12,9 @@ import { makeChatKey } from "../utils/chat-key.ts";
 import { Logger } from "../utils/logger.ts";
 import { errorMessage } from "../utils/time.ts";
 import type { MessageGatewayClient } from "./client.ts";
+import { defaultChatOptions } from "./client.ts";
 import { qfaceName } from "./qface.ts";
-import { parseOneBotSegments } from "./segments.ts";
+import { parseOneBotSegments, renderSegmentsText } from "./segments.ts";
 
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
@@ -36,20 +37,13 @@ export interface OneBotEvent {
   raw_message?: string;
   likes?: { emoji_id?: string | number; count?: number }[];
   is_add?: boolean;
-  sender?: {
-    nickname?: string;
-    card?: string;
-  };
+  sender?: { nickname?: string; card?: string };
 }
 
-function buildEventWsUrl(baseUrl: string, account: string): string {
-  const url = new URL(
-    `${baseUrl}/api/v1/accounts/${encodeURIComponent(account)}/ws/event`,
-  );
-
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-
-  return url.toString();
+export interface HandleEventResult {
+  accepted: boolean;
+  reason?: string;
+  messageId?: number;
 }
 
 export class GatewayEventSubscriber {
@@ -102,8 +96,13 @@ export class GatewayEventSubscriber {
     }
 
     this.#started = true;
-    const wsUrl = buildEventWsUrl(this.#baseUrl, this.#account);
-    const socket = new ReconnectingWebSocket(wsUrl, undefined, {
+    const url = new URL(
+      `${this.#baseUrl}/api/v1/accounts/${encodeURIComponent(this.#account)}/ws/event`,
+    );
+
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+
+    const socket = new ReconnectingWebSocket(url.toString(), undefined, {
       WebSocket: this.#createSocketClass(),
       minReconnectionDelay: RECONNECT_MIN_MS,
       maxReconnectionDelay: RECONNECT_MAX_MS,
@@ -133,23 +132,17 @@ export class GatewayEventSubscriber {
         return;
       }
 
-      let parsed: unknown;
-
       try {
-        parsed = JSON.parse(event.data);
+        const parsed = JSON.parse(event.data) as unknown;
+
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          this.#enqueueEvent(parsed);
+        }
       } catch (error) {
         this.#logger.warn("Ignored malformed OneBot WS frame", {
           error: errorMessage(error),
         });
-
-        return;
       }
-
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return;
-      }
-
-      this.#enqueueEvent(parsed);
     });
 
     socket.addEventListener("error", (event) => {
@@ -162,7 +155,6 @@ export class GatewayEventSubscriber {
       const wasConnected = this.#connected;
 
       this.#connected = false;
-
       if (wasConnected) {
         this.#logger.info("Gateway event stream closed", {
           code: event.code,
@@ -178,20 +170,12 @@ export class GatewayEventSubscriber {
   public async stop(): Promise<void> {
     this.#started = false;
     this.#connected = false;
-
-    const socket = this.#socket;
-
+    this.#socket?.close(1000, "shutdown");
     this.#socket = null;
-    socket?.close(1000, "shutdown");
-
     await Promise.allSettled(this.#chatQueues.values());
   }
 
-  public async handleEvent(payload: OneBotEvent): Promise<{
-    accepted: boolean;
-    reason?: string;
-    messageId?: number;
-  }> {
+  public async handleEvent(payload: OneBotEvent): Promise<HandleEventResult> {
     if (payload.post_type === "meta_event") {
       return { accepted: true, reason: "meta_event" };
     }
@@ -201,158 +185,17 @@ export class GatewayEventSubscriber {
       (payload.post_type === "notice" &&
         payload.notice_type !== "friend_recall" &&
         payload.group_id !== undefined);
-    const eventGroupId =
-      isGroupEvent && payload.group_id !== undefined
-        ? String(payload.group_id)
-        : "";
 
-    if (eventGroupId && !isGroupAllowed(this.#getSettings(), eventGroupId)) {
+    if (
+      isGroupEvent &&
+      payload.group_id !== undefined &&
+      !isGroupAllowed(this.#getSettings(), String(payload.group_id))
+    ) {
       return { accepted: true, reason: "group_restricted" };
     }
 
-    if (
-      payload.post_type === "notice" &&
-      (payload.notice_type === "group_recall" ||
-        payload.notice_type === "friend_recall")
-    ) {
-      const kind: ChatKind =
-        payload.notice_type === "group_recall" ? "group" : "private";
-      const rawId = kind === "group" ? payload.group_id : payload.user_id;
-      const msgId = payload.message_id;
-
-      if (rawId !== undefined && msgId !== undefined) {
-        const chatKey = makeChatKey(kind, String(rawId));
-        const recalledAt =
-          typeof payload.time === "number" ? payload.time * 1000 : Date.now();
-
-        await this.#store.messages.markRecalled(
-          chatKey,
-          String(msgId),
-          recalledAt,
-        );
-      }
-
-      return { accepted: true, reason: "recall" };
-    }
-
-    if (
-      payload.post_type === "notice" &&
-      payload.notice_type === "group_msg_emoji_like"
-    ) {
-      const groupId = payload.group_id ? String(payload.group_id) : "";
-      const msgId = payload.message_id ? String(payload.message_id) : "";
-      const userId = String(payload.user_id ?? "");
-      const botQQ = this.#getSettings().bot.botQQ;
-
-      if (groupId && msgId && (!botQQ || userId !== botQQ)) {
-        const chatKey = makeChatKey("group", groupId);
-        const isAdd = payload.is_add !== false;
-
-        for (const like of payload.likes ?? []) {
-          const emojiId = String(like.emoji_id ?? "").trim();
-
-          if (!emojiId) {
-            continue;
-          }
-
-          await this.#store.reactions.apply({
-            chatKey,
-            onebotMessageId: msgId,
-            emojiId,
-            emojiName: qfaceName(emojiId),
-            userId: userId || "unknown",
-            set: isAdd,
-          });
-        }
-      }
-
-      return { accepted: true, reason: "emoji_like" };
-    }
-
-    if (
-      payload.post_type === "notice" &&
-      payload.notice_type === "notify" &&
-      payload.sub_type === "poke"
-    ) {
-      const settings = this.#getSettings();
-      const botQQ = settings.bot.botQQ || String(payload.self_id ?? "");
-      const pokerId = String(payload.user_id ?? payload.sender_id ?? "").trim();
-      const targetId = String(payload.target_id ?? "").trim();
-
-      if (!pokerId || (botQQ && pokerId === botQQ)) {
-        return { accepted: true, reason: "poke_ignored_self" };
-      }
-
-      if (targetId && botQQ && targetId !== botQQ) {
-        return { accepted: true, reason: "poke_other_target" };
-      }
-
-      const rawGroupId =
-        payload.group_id !== undefined && String(payload.group_id).trim()
-          ? String(payload.group_id).trim()
-          : "";
-      const kind: ChatKind = rawGroupId ? "group" : "private";
-      const chatId = kind === "group" ? rawGroupId : pokerId;
-      const rawTimeSec =
-        typeof payload.time === "number" && payload.time > 0
-          ? payload.time
-          : Math.floor(Date.now() / 1000);
-      const sentAt = rawTimeSec * 1000;
-      const resolvedName =
-        kind === "group"
-          ? await this.#gateway.getGroupMemberName(chatId, pokerId)
-          : await this.#gateway.getUserDisplayName(pokerId);
-      const senderName = await this.#gateway.resolveSenderName({
-        userId: pokerId,
-        isBot: false,
-        nickname: resolvedName ?? undefined,
-      });
-
-      await this.#gateway.ensureChatWithTitle(kind, chatId, {
-        titleHint:
-          kind === "private" && senderName !== pokerId ? senderName : undefined,
-        enabled:
-          kind === "group"
-            ? settings.policy.groupDefaultMode !== "off"
-            : settings.policy.privateDefaultEnabled,
-        triggerMode:
-          kind === "group" ? settings.policy.groupDefaultMode : "smart_observe",
-      });
-
-      const { message, created } = await this.#store.messages.capture({
-        kind,
-        chatId,
-        onebotMessageId: `poke:${kind}:${chatId}:${pokerId}:${rawTimeSec}`,
-        userId: pokerId,
-        senderName,
-        text: "[戳了戳树莓娘]",
-        segments: [
-          {
-            type: "poke",
-            data: { user_id: pokerId, target_id: botQQ || targetId },
-          },
-        ],
-        replyToMessageId: null,
-        isBot: false,
-        mentionedBot: true,
-        sentAt,
-      });
-
-      if (!created) {
-        return { accepted: true, reason: "duplicate", messageId: message.id };
-      }
-
-      if (!settings.bot.paused) {
-        await this.#gate.ingest(message);
-      }
-
-      this.#logger.debug("Captured OneBot poke notice", {
-        messageId: message.id,
-        chatKey: message.chatKey,
-        pokerId,
-      });
-
-      return { accepted: true, reason: "poke", messageId: message.id };
+    if (payload.post_type === "notice") {
+      return this.#handleNotice(payload);
     }
 
     if (payload.post_type !== "message") {
@@ -362,6 +205,136 @@ export class GatewayEventSubscriber {
       };
     }
 
+    return this.#handleMessage(payload);
+  }
+
+  async #handleNotice(payload: OneBotEvent): Promise<HandleEventResult> {
+    if (
+      payload.notice_type === "group_recall" ||
+      payload.notice_type === "friend_recall"
+    ) {
+      const kind: ChatKind =
+        payload.notice_type === "group_recall" ? "group" : "private";
+      const rawId = kind === "group" ? payload.group_id : payload.user_id;
+
+      if (rawId !== undefined && payload.message_id !== undefined) {
+        await this.#store.messages.markRecalled(
+          makeChatKey(kind, String(rawId)),
+          String(payload.message_id),
+          typeof payload.time === "number" ? payload.time * 1000 : Date.now(),
+        );
+      }
+
+      return { accepted: true, reason: "recall" };
+    }
+
+    if (payload.notice_type === "group_msg_emoji_like") {
+      const groupId = payload.group_id ? String(payload.group_id) : "";
+      const msgId = payload.message_id ? String(payload.message_id) : "";
+      const userId = String(payload.user_id ?? "");
+      const botQQ = this.#getSettings().bot.botQQ;
+
+      if (groupId && msgId && (!botQQ || userId !== botQQ)) {
+        const chatKey = makeChatKey("group", groupId);
+        const set = payload.is_add !== false;
+
+        for (const like of payload.likes ?? []) {
+          const emojiId = String(like.emoji_id ?? "").trim();
+
+          if (emojiId) {
+            await this.#store.reactions.apply({
+              chatKey,
+              onebotMessageId: msgId,
+              emojiId,
+              emojiName: qfaceName(emojiId),
+              userId: userId || "unknown",
+              set,
+            });
+          }
+        }
+      }
+
+      return { accepted: true, reason: "emoji_like" };
+    }
+
+    if (payload.notice_type === "notify" && payload.sub_type === "poke") {
+      return this.#handlePoke(payload);
+    }
+
+    return { accepted: true, reason: "ignored:notice" };
+  }
+
+  async #handlePoke(payload: OneBotEvent): Promise<HandleEventResult> {
+    const settings = this.#getSettings();
+    const botQQ = settings.bot.botQQ || String(payload.self_id ?? "");
+    const pokerId = String(payload.user_id ?? payload.sender_id ?? "").trim();
+    const targetId = String(payload.target_id ?? "").trim();
+
+    if (!pokerId || (botQQ && pokerId === botQQ)) {
+      return { accepted: true, reason: "poke_ignored_self" };
+    }
+
+    if (targetId && botQQ && targetId !== botQQ) {
+      return { accepted: true, reason: "poke_other_target" };
+    }
+
+    const rawGroupId =
+      payload.group_id === undefined ? "" : String(payload.group_id).trim();
+    const kind: ChatKind = rawGroupId ? "group" : "private";
+    const chatId = kind === "group" ? rawGroupId : pokerId;
+    const rawTimeSec =
+      typeof payload.time === "number" && payload.time > 0
+        ? payload.time
+        : Math.floor(Date.now() / 1000);
+    const chatOptions = defaultChatOptions(kind, settings);
+    const [resolvedName] = await Promise.all([
+      kind === "group"
+        ? this.#gateway.getGroupMemberName(chatId, pokerId)
+        : this.#gateway.getUserDisplayName(pokerId),
+      kind === "group"
+        ? this.#gateway.ensureChatWithTitle(kind, chatId, chatOptions)
+        : null,
+    ]);
+    const senderName = resolvedName || pokerId;
+
+    if (kind === "private") {
+      await this.#gateway.ensureChatWithTitle(kind, chatId, {
+        titleHint: senderName === pokerId ? undefined : senderName,
+        ...chatOptions,
+      });
+    }
+
+    const { message, created } = await this.#store.messages.capture({
+      kind,
+      chatId,
+      onebotMessageId: `poke:${kind}:${chatId}:${pokerId}:${rawTimeSec}`,
+      userId: pokerId,
+      senderName,
+      text: "[戳了戳树莓娘]",
+      segments: [
+        {
+          type: "poke",
+          data: { user_id: pokerId, target_id: botQQ || targetId },
+        },
+      ],
+      replyToMessageId: null,
+      isBot: false,
+      mentionedBot: true,
+      sentAt: rawTimeSec * 1000,
+    });
+
+    if (!created) {
+      return { accepted: true, reason: "duplicate", messageId: message.id };
+    }
+
+    if (!settings.bot.paused) {
+      await this.#gate.ingest(message);
+    }
+
+    return { accepted: true, reason: "poke", messageId: message.id };
+  }
+
+  async #handleMessage(payload: OneBotEvent): Promise<HandleEventResult> {
     if (
       payload.message_type !== "group" &&
       payload.message_type !== "private"
@@ -383,44 +356,33 @@ export class GatewayEventSubscriber {
 
     const settings = this.#getSettings();
     const botQQ = settings.bot.botQQ || String(payload.self_id ?? "");
+    const botName = settings.bot.names[0];
+    const isBot = Boolean(botQQ && userId === botQQ);
     const parsed = parseOneBotSegments(
       payload.message ?? payload.raw_message ?? "",
       botQQ,
-      settings.bot.names[0],
+      botName,
     );
-    const mentionEnriched = await this.#gateway.enrichMentionNames(
-      kind,
-      chatId,
-      parsed.segments,
-      botQQ,
-    );
-    const messageText = mentionEnriched
-      ? parseOneBotSegments(parsed.segments, botQQ, settings.bot.names[0]).text
-      : parsed.text;
-    const isBot = Boolean(botQQ && userId === botQQ);
-    const senderName = await this.#gateway.resolveSenderName({
-      userId,
-      isBot,
-      card: payload.sender?.card,
-      nickname: payload.sender?.nickname,
-    });
-    const sentAt =
-      typeof payload.time === "number" && payload.time > 0
-        ? payload.time * 1000
-        : Date.now();
+    const chatOptions = defaultChatOptions(kind, settings);
+    const [mentionEnriched, senderName] = await Promise.all([
+      this.#gateway.enrichMentionNames(kind, chatId, parsed.segments, botQQ),
+      this.#gateway.resolveSenderName({
+        userId,
+        isBot,
+        card: payload.sender?.card,
+        nickname: payload.sender?.nickname,
+      }),
+      kind === "group"
+        ? this.#gateway.ensureChatWithTitle(kind, chatId, chatOptions)
+        : null,
+    ]);
 
-    await this.#gateway.ensureChatWithTitle(kind, chatId, {
-      titleHint:
-        kind === "private" && !isBot && senderName !== userId
-          ? senderName
-          : undefined,
-      enabled:
-        kind === "group"
-          ? settings.policy.groupDefaultMode !== "off"
-          : settings.policy.privateDefaultEnabled,
-      triggerMode:
-        kind === "group" ? settings.policy.groupDefaultMode : "smart_observe",
-    });
+    if (kind === "private") {
+      await this.#gateway.ensureChatWithTitle(kind, chatId, {
+        titleHint: !isBot && senderName !== userId ? senderName : undefined,
+        ...chatOptions,
+      });
+    }
 
     const { message, created } = await this.#store.messages.capture({
       kind,
@@ -428,12 +390,17 @@ export class GatewayEventSubscriber {
       onebotMessageId,
       userId,
       senderName,
-      text: messageText,
+      text: mentionEnriched
+        ? renderSegmentsText(parsed.segments, botQQ, botName)
+        : parsed.text,
       segments: parsed.segments,
       replyToMessageId: parsed.replyToMessageId,
       isBot,
       mentionedBot: parsed.mentionedBot,
-      sentAt,
+      sentAt:
+        typeof payload.time === "number" && payload.time > 0
+          ? payload.time * 1000
+          : Date.now(),
     });
 
     if (!created) {
@@ -444,22 +411,9 @@ export class GatewayEventSubscriber {
       await this.#media.enqueueMessageAssets(message, parsed.attachments);
     }
 
-    if (!isBot) {
-      if (settings.bot.paused) {
-        this.#logger.debug("Bot paused; archived message without gating", {
-          messageId: message.id,
-          chatKey: message.chatKey,
-        });
-      } else {
-        await this.#gate.ingest(message);
-      }
+    if (!isBot && !settings.bot.paused) {
+      await this.#gate.ingest(message);
     }
-
-    this.#logger.debug("Captured OneBot message", {
-      messageId: message.id,
-      chatKey: message.chatKey,
-      mentionedBot: message.mentionedBot,
-    });
 
     return { accepted: true, messageId: message.id };
   }
@@ -478,7 +432,6 @@ export class GatewayEventSubscriber {
 
         let alive = true;
         let pingTimer: ReturnType<typeof setInterval> | null = null;
-
         const clearPing = () => {
           if (pingTimer) {
             clearInterval(pingTimer);
@@ -501,11 +454,9 @@ export class GatewayEventSubscriber {
           }, PING_INTERVAL_MS);
           pingTimer.unref();
         });
-
         this.on("pong", () => {
           alive = true;
         });
-
         this.on("unexpected-response", (_req, res) => {
           res.resume();
           const status = res.statusCode ?? 0;
@@ -515,13 +466,8 @@ export class GatewayEventSubscriber {
               status,
               account,
             });
-          } else if (status === 503) {
-            logger.warn("Gateway event stream unavailable; retrying", {
-              status,
-              account,
-            });
           } else {
-            logger.warn("Unexpected gateway WebSocket handshake response", {
+            logger.warn("Gateway event stream handshake failed; retrying", {
               status,
               account,
             });
@@ -530,24 +476,16 @@ export class GatewayEventSubscriber {
           clearPing();
           this.terminate();
         });
-
         this.on("close", clearPing);
       }
     };
   }
 
-  #eventQueueKey(event: OneBotEvent): string {
-    if (event.group_id !== undefined && String(event.group_id).trim()) {
-      return `group:${String(event.group_id).trim()}`;
-    }
-
-    const userId = String(event.user_id ?? event.sender_id ?? "").trim();
-
-    return userId ? `private:${userId}` : "__global__";
-  }
-
   #enqueueEvent(event: OneBotEvent): void {
-    const key = this.#eventQueueKey(event);
+    const gid =
+      event.group_id === undefined ? "" : String(event.group_id).trim();
+    const uid = String(event.user_id ?? event.sender_id ?? "").trim();
+    const key = gid ? `group:${gid}` : uid ? `private:${uid}` : "__global__";
     const prev = this.#chatQueues.get(key) ?? Promise.resolve();
     const next = prev.then(async () => {
       if (!this.#started) {

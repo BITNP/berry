@@ -18,16 +18,18 @@ export interface ParsedSegments {
   attachments: ExtractedAttachment[];
 }
 
-interface ParsedContactCard {
-  kind: "user" | "group";
-  rawId: string;
-  name: string;
-  tag: string;
+export interface MessageMentions {
+  mentionedBot: boolean;
+  mentionedAll: boolean;
+  mentionedUsers: { qq: string; userRef?: string; name?: string }[];
 }
 
 const CQ_PATTERN = /\[CQ:([\w.-]+)(?:,([^\]]*))?\]/g;
 const HTTP_URL_RE = /^https?:\/\//i;
 const DIGITS_RE = /^\d+$/;
+const PLACEHOLDER_SENDER_NAMES = new Set(["临时会话"]);
+
+const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
 const unescapeCQ = (value: string): string =>
   value
@@ -36,128 +38,38 @@ const unescapeCQ = (value: string): string =>
     .replaceAll("&#93;", "]")
     .replaceAll("&amp;", "&");
 
-function formatContactCard(card: ParsedContactCard, ids?: ModelIds): string {
-  const ref =
-    ids && card.rawId
-      ? card.kind === "group"
-        ? ids.groupRef(card.rawId)
-        : ids.userRef(card.rawId)
-      : "";
+export function cleanOneBotName(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
 
-  if (card.name && ref) {
-    return `[${card.tag}: ${card.name} (${ref})]`;
-  }
-
-  if (ref) {
-    return `[${card.tag}: ${ref}]`;
-  }
-
-  if (card.name) {
-    return `[${card.tag}: ${card.name}]`;
-  }
-
-  return `[${card.tag}]`;
+  return !trimmed || PLACEHOLDER_SENDER_NAMES.has(trimmed) ? null : trimmed;
 }
 
-function parseContactFromJsonCard(
-  doc: Record<string, unknown>,
-  meta: Record<string, unknown> | null,
-  prompt: string,
-): ParsedContactCard | null {
-  const app = typeof doc.app === "string" ? doc.app : "";
-  const view = typeof doc.view === "string" ? doc.view : "";
-  const contactObj =
-    meta?.contact && typeof meta.contact === "object"
-      ? (meta.contact as Record<string, unknown>)
-      : null;
+export function cleanMentionName(raw: unknown, qq?: string): string {
+  const cleaned = cleanOneBotName(
+    String(raw ?? "")
+      .trim()
+      .replace(/^@+/, ""),
+  );
 
-  let candidate: Record<string, unknown> | null = contactObj;
+  return cleaned && cleaned !== qq ? cleaned : "";
+}
 
-  if (!candidate && meta) {
-    for (const value of Object.values(meta)) {
-      if (!value || typeof value !== "object") {
-        continue;
-      }
+function formatContactCard(
+  kind: "user" | "group",
+  rawId: string,
+  name: string,
+  tag: string,
+  ids?: ModelIds,
+): string {
+  const ref =
+    ids && rawId
+      ? kind === "group"
+        ? ids.groupRef(rawId)
+        : ids.userRef(rawId)
+      : "";
+  const detail = name && ref ? `${name} (${ref})` : ref || name;
 
-      const inner = value as Record<string, unknown>;
-      const jump =
-        typeof inner.jumpUrl === "string"
-          ? inner.jumpUrl
-          : typeof inner.qqdocurl === "string"
-            ? inner.qqdocurl
-            : "";
-
-      if (jump.startsWith("mqqapi://card/show_pslcard")) {
-        candidate = inner;
-
-        break;
-      }
-    }
-  }
-
-  const isContactCard =
-    Boolean(candidate) ||
-    view === "contact" ||
-    app === "com.tencent.contact.lua" ||
-    app === "com.tencent.troopsharecard";
-
-  if (!isContactCard) {
-    return null;
-  }
-
-  const inner = candidate ?? {};
-  const jumpUrl =
-    typeof inner.jumpUrl === "string"
-      ? inner.jumpUrl.trim()
-      : typeof inner.qqdocurl === "string"
-        ? inner.qqdocurl.trim()
-        : "";
-  let urlUin = "";
-  let urlGroupCode = "";
-  let urlCardType = "";
-
-  if (jumpUrl) {
-    try {
-      const parsed = new URL(jumpUrl);
-
-      urlUin = parsed.searchParams.get("uin")?.trim() ?? "";
-      urlGroupCode = parsed.searchParams.get("group_code")?.trim() ?? "";
-      urlCardType = parsed.searchParams.get("card_type")?.trim() ?? "";
-    } catch {
-      // Ignore malformed internal scheme URL.
-    }
-  }
-
-  const rawTag = typeof inner.tag === "string" ? inner.tag.trim() : "";
-  const kind: "user" | "group" =
-    urlCardType === "group" ||
-    Boolean(urlGroupCode) ||
-    app === "com.tencent.troopsharecard" ||
-    rawTag.includes("群") ||
-    prompt.includes("群")
-      ? "group"
-      : "user";
-  const tag = rawTag || (kind === "group" ? "推荐群聊" : "推荐好友");
-
-  let rawId = "";
-
-  if (DIGITS_RE.test(urlGroupCode)) {
-    rawId = urlGroupCode;
-  } else if (DIGITS_RE.test(urlUin)) {
-    rawId = urlUin;
-  } else if (typeof inner.contact === "string") {
-    rawId = inner.contact.match(/\d{5,}/)?.[0] ?? "";
-  }
-
-  const nickname =
-    typeof inner.nickname === "string" ? inner.nickname.trim() : "";
-  const title = typeof inner.title === "string" ? inner.title.trim() : "";
-  const promptName = prompt
-    .replace(/^\[?推荐(?:联系人|好友|群聊)\]?[：:]\s*/, "")
-    .trim();
-  const name = nickname || title || promptName;
-
-  return { kind, rawId, name, tag };
+  return detail ? `[${tag}: ${detail}]` : `[${tag}]`;
 }
 
 function summarizeJsonCard(rawData: unknown, ids?: ModelIds): string {
@@ -167,38 +79,89 @@ function summarizeJsonCard(rawData: unknown, ids?: ModelIds): string {
 
   try {
     const doc = JSON.parse(rawData) as Record<string, unknown>;
-    const prompt = typeof doc.prompt === "string" ? doc.prompt.trim() : "";
+    const prompt = str(doc.prompt);
     const meta =
       doc.meta && typeof doc.meta === "object"
         ? (doc.meta as Record<string, unknown>)
         : null;
+    const metaValues = meta
+      ? Object.values(meta).filter(
+          (v): v is Record<string, unknown> =>
+            Boolean(v) && typeof v === "object",
+        )
+      : [];
 
-    const contact = parseContactFromJsonCard(doc, meta, prompt);
+    const contactObj =
+      (meta?.contact && typeof meta.contact === "object"
+        ? (meta.contact as Record<string, unknown>)
+        : null) ??
+      metaValues.find((inner) =>
+        (str(inner.jumpUrl) || str(inner.qqdocurl)).startsWith(
+          "mqqapi://card/show_pslcard",
+        ),
+      ) ??
+      null;
 
-    if (contact) {
-      return formatContactCard(contact, ids);
+    const app = str(doc.app);
+
+    if (
+      contactObj ||
+      str(doc.view) === "contact" ||
+      app === "com.tencent.contact.lua" ||
+      app === "com.tencent.troopsharecard"
+    ) {
+      const inner = contactObj ?? {};
+      const jumpUrl = str(inner.jumpUrl) || str(inner.qqdocurl);
+      let urlUin = "";
+      let urlGroupCode = "";
+      let urlCardType = "";
+
+      if (jumpUrl && URL.canParse(jumpUrl)) {
+        const sp = new URL(jumpUrl).searchParams;
+
+        urlUin = sp.get("uin")?.trim() ?? "";
+        urlGroupCode = sp.get("group_code")?.trim() ?? "";
+        urlCardType = sp.get("card_type")?.trim() ?? "";
+      }
+
+      const rawTag = str(inner.tag);
+      const kind: "user" | "group" =
+        urlCardType === "group" ||
+        Boolean(urlGroupCode) ||
+        app === "com.tencent.troopsharecard" ||
+        rawTag.includes("群") ||
+        prompt.includes("群")
+          ? "group"
+          : "user";
+      const rawId = DIGITS_RE.test(urlGroupCode)
+        ? urlGroupCode
+        : DIGITS_RE.test(urlUin)
+          ? urlUin
+          : (str(inner.contact).match(/\d{5,}/)?.[0] ?? "");
+      const name =
+        str(inner.nickname) ||
+        str(inner.title) ||
+        prompt.replace(/^\[?推荐(?:联系人|好友|群聊)\]?[：:]\s*/, "").trim();
+
+      return formatContactCard(
+        kind,
+        rawId,
+        name,
+        rawTag || (kind === "group" ? "推荐群聊" : "推荐好友"),
+        ids,
+      );
     }
 
-    if (meta) {
-      for (const value of Object.values(meta)) {
-        if (value && typeof value === "object") {
-          const inner = value as Record<string, unknown>;
-          const title =
-            typeof inner.title === "string" ? inner.title.trim() : "";
-          const desc = typeof inner.desc === "string" ? inner.desc.trim() : "";
-          const rawLink =
-            typeof inner.qqdocurl === "string"
-              ? inner.qqdocurl.trim()
-              : typeof inner.jumpUrl === "string"
-                ? inner.jumpUrl.trim()
-                : "";
-          const link = HTTP_URL_RE.test(rawLink) ? rawLink : "";
-          const parts = [title, desc, link].filter(Boolean);
+    for (const inner of metaValues) {
+      const rawLink = str(inner.qqdocurl) || str(inner.jumpUrl);
+      const parts = [
+        str(inner.title),
+        str(inner.desc),
+        HTTP_URL_RE.test(rawLink) ? rawLink : "",
+      ].filter(Boolean);
 
-          if (parts.length > 0) {
-            return `[分享: ${parts.join(" - ").slice(0, 220)}]`;
-          }
-        }
+      if (parts.length > 0) {
+        return `[分享: ${parts.join(" - ").slice(0, 220)}]`;
       }
     }
 
@@ -212,7 +175,7 @@ function summarizeJsonCard(rawData: unknown, ids?: ModelIds): string {
   return "[卡片消息]";
 }
 
-function normalizeSegments(rawMessage: unknown): OneBotSegment[] {
+export function normalizeSegments(rawMessage: unknown): OneBotSegment[] {
   if (Array.isArray(rawMessage)) {
     return rawMessage
       .filter(
@@ -245,12 +208,10 @@ function normalizeSegments(rawMessage: unknown): OneBotSegment[] {
       });
     }
 
-    const type = match[1]!;
-    const rawParams = match[2] ?? "";
     const data: Record<string, string> = {};
 
-    if (rawParams) {
-      for (const pair of rawParams.split(",")) {
+    if (match[2]) {
+      for (const pair of match[2].split(",")) {
         const eq = pair.indexOf("=");
 
         if (eq > 0) {
@@ -259,7 +220,7 @@ function normalizeSegments(rawMessage: unknown): OneBotSegment[] {
       }
     }
 
-    segments.push({ type, data });
+    segments.push({ type: match[1]!, data });
     cursor = index + match[0].length;
   }
 
@@ -271,25 +232,6 @@ function normalizeSegments(rawMessage: unknown): OneBotSegment[] {
   }
 
   return segments;
-}
-
-export interface MessageMentions {
-  mentionedBot: boolean;
-  mentionedAll: boolean;
-  mentionedUsers: { qq: string; userRef?: string; name?: string }[];
-}
-
-export function cleanMentionName(raw: unknown, qq?: string): string {
-  const cleaned = String(raw ?? "")
-    .trim()
-    .replace(/^@+/, "")
-    .trim();
-
-  if (!cleaned || (qq && cleaned === qq)) {
-    return "";
-  }
-
-  return cleaned;
 }
 
 export function extractMessageMentions(
@@ -315,47 +257,35 @@ export function extractMessageMentions(
 
     if (qq === "all") {
       mentionedAll = true;
-
-      continue;
-    }
-
-    if (botQQ && qq === botQQ) {
+    } else if (botQQ && qq === botQQ) {
       mentionedBot = true;
+    } else if (DIGITS_RE.test(qq) && !seen.has(qq)) {
+      seen.add(qq);
+      const name =
+        cleanMentionName(seg.data.name, qq) ||
+        options?.userNames?.get(qq) ||
+        "";
+      const userRef = options?.ids?.userRef(qq);
 
-      continue;
+      mentionedUsers.push({
+        qq,
+        ...(userRef ? { userRef } : {}),
+        ...(name ? { name } : {}),
+      });
     }
-
-    if (!DIGITS_RE.test(qq) || seen.has(qq)) {
-      continue;
-    }
-
-    seen.add(qq);
-    const name =
-      cleanMentionName(seg.data.name, qq) || options?.userNames?.get(qq) || "";
-    const userRef = options?.ids ? options.ids.userRef(qq) : undefined;
-
-    mentionedUsers.push({
-      qq,
-      ...(userRef ? { userRef } : {}),
-      ...(name ? { name } : {}),
-    });
   }
 
   return { mentionedBot, mentionedAll, mentionedUsers };
 }
 
-export function parseOneBotSegments(
-  rawMessage: unknown,
+export function renderSegmentsText(
+  segments: readonly OneBotSegment[],
   botQQ: string,
   botName = "树莓娘",
   ids?: ModelIds,
   userNames?: ReadonlyMap<string, string>,
-): ParsedSegments {
-  const segments = normalizeSegments(rawMessage);
+): string {
   const parts: string[] = [];
-  const attachments: ExtractedAttachment[] = [];
-  let replyToMessageId: string | null = null;
-  let mentionedBot = false;
 
   for (const seg of segments) {
     switch (seg.type) {
@@ -371,57 +301,31 @@ export function parseOneBotSegments(
 
       case "at": {
         const qq = String(seg.data.qq ?? "").trim();
-        const isBotMention = Boolean(qq && botQQ && qq === botQQ);
-
-        if (isBotMention) {
-          mentionedBot = true;
-        }
-
         const name =
           cleanMentionName(seg.data.name, qq) || userNames?.get(qq) || "";
 
         if (qq === "all") {
           parts.push("@全体成员");
-        } else if (isBotMention) {
+        } else if (qq && botQQ && qq === botQQ) {
           parts.push(`@${botName || "树莓娘"}`);
         } else if (ids && DIGITS_RE.test(qq)) {
           const ref = ids.userRef(qq);
 
           parts.push(name ? `@${name} (${ref})` : `@${ref}`);
-        } else if (name) {
-          parts.push(`@${name}`);
-        } else if (qq) {
-          parts.push(`@${qq}`);
+        } else if (name || qq) {
+          parts.push(`@${name || qq}`);
         }
 
         break;
       }
 
       case "reply": {
-        const id = seg.data.id ?? seg.data.seq;
-
-        if (id !== undefined && id !== null && !replyToMessageId) {
-          replyToMessageId = String(id);
-        }
-
         break;
       }
 
       case "image": {
-        const rawUrl = String(
-          seg.data.url ?? seg.data.file ?? seg.data.file_id ?? "",
-        ).trim();
         const name = String(seg.data.summary ?? seg.data.file ?? "").trim();
-        const subType = String(seg.data.sub_type ?? seg.data.subType ?? "");
-        const isSticker =
-          subType === "1" || /动画表情|表情包|\[表情\]/.test(name);
 
-        attachments.push({
-          kind: "image",
-          rawUrl,
-          name,
-          ...(isSticker ? { isSticker: true } : {}),
-        });
         parts.push(name ? `[图片: ${name}]` : "[图片]");
 
         break;
@@ -429,12 +333,6 @@ export function parseOneBotSegments(
 
       case "record":
       case "audio": {
-        const rawUrl = String(
-          seg.data.url ?? seg.data.file ?? seg.data.file_id ?? "",
-        ).trim();
-        const name = String(seg.data.file ?? "").trim();
-
-        attachments.push({ kind: "audio", rawUrl, name });
         parts.push("[语音]");
 
         break;
@@ -448,11 +346,7 @@ export function parseOneBotSegments(
 
       case "file": {
         const name = String(seg.data.name ?? seg.data.file ?? "").trim();
-        const rawUrl = String(
-          seg.data.url ?? seg.data.file_id ?? seg.data.file ?? "",
-        ).trim();
 
-        attachments.push({ kind: "file", rawUrl, name });
         parts.push(name ? `[文件: ${name}]` : "[文件]");
 
         break;
@@ -465,17 +359,6 @@ export function parseOneBotSegments(
       }
 
       case "forward": {
-        const rawUrl = String(seg.data.id ?? "").trim();
-        const embeddedForward = Array.isArray(seg.data.content)
-          ? seg.data.content
-          : undefined;
-
-        attachments.push({
-          kind: "forward",
-          rawUrl,
-          name: "合并转发",
-          embeddedForward,
-        });
         parts.push("[合并转发]");
 
         break;
@@ -487,12 +370,10 @@ export function parseOneBotSegments(
 
         parts.push(
           formatContactCard(
-            {
-              kind,
-              rawId: DIGITS_RE.test(rawId) ? rawId : "",
-              name: "",
-              tag: kind === "group" ? "推荐群聊" : "推荐好友",
-            },
+            kind,
+            DIGITS_RE.test(rawId) ? rawId : "",
+            "",
+            kind === "group" ? "推荐群聊" : "推荐好友",
             ids,
           ),
         );
@@ -520,9 +401,80 @@ export function parseOneBotSegments(
     }
   }
 
+  return parts.join("").trim();
+}
+
+export function parseOneBotSegments(
+  rawMessage: unknown,
+  botQQ: string,
+  botName = "树莓娘",
+  ids?: ModelIds,
+  userNames?: ReadonlyMap<string, string>,
+): ParsedSegments {
+  const segments = normalizeSegments(rawMessage);
+  const attachments: ExtractedAttachment[] = [];
+  let replyToMessageId: string | null = null;
+  let mentionedBot = false;
+
+  for (const seg of segments) {
+    if (seg.type === "at") {
+      const qq = String(seg.data.qq ?? "").trim();
+
+      if (qq && botQQ && qq === botQQ) {
+        mentionedBot = true;
+      }
+    } else if (seg.type === "reply" && !replyToMessageId) {
+      const id = seg.data.id ?? seg.data.seq;
+
+      if (id !== undefined && id !== null) {
+        replyToMessageId = String(id);
+      }
+    } else if (seg.type === "image") {
+      const rawUrl = String(
+        seg.data.url ?? seg.data.file ?? seg.data.file_id ?? "",
+      ).trim();
+      const name = String(seg.data.summary ?? seg.data.file ?? "").trim();
+      const subType = String(seg.data.sub_type ?? seg.data.subType ?? "");
+      const isSticker =
+        subType === "1" || /动画表情|表情包|\[表情\]/.test(name);
+
+      attachments.push({
+        kind: "image",
+        rawUrl,
+        name,
+        ...(isSticker ? { isSticker: true } : {}),
+      });
+    } else if (seg.type === "record" || seg.type === "audio") {
+      attachments.push({
+        kind: "audio",
+        rawUrl: String(
+          seg.data.url ?? seg.data.file ?? seg.data.file_id ?? "",
+        ).trim(),
+        name: String(seg.data.file ?? "").trim(),
+      });
+    } else if (seg.type === "file") {
+      attachments.push({
+        kind: "file",
+        rawUrl: String(
+          seg.data.url ?? seg.data.file_id ?? seg.data.file ?? "",
+        ).trim(),
+        name: String(seg.data.name ?? seg.data.file ?? "").trim(),
+      });
+    } else if (seg.type === "forward") {
+      attachments.push({
+        kind: "forward",
+        rawUrl: String(seg.data.id ?? "").trim(),
+        name: "合并转发",
+        embeddedForward: Array.isArray(seg.data.content)
+          ? seg.data.content
+          : undefined,
+      });
+    }
+  }
+
   return {
     segments,
-    text: parts.join("").trim(),
+    text: renderSegmentsText(segments, botQQ, botName, ids, userNames),
     replyToMessageId,
     mentionedBot,
     attachments,
@@ -542,11 +494,11 @@ export function renderMessageTextForModel(
     return message.text;
   }
 
-  return parseOneBotSegments(
+  return renderSegmentsText(
     message.segments,
     options.botQQ,
     options.botName,
     options.ids,
     options.userNames,
-  ).text;
+  );
 }

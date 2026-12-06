@@ -16,44 +16,46 @@ import type {
 } from "../types.ts";
 import { Logger } from "../utils/logger.ts";
 import { formatDateTime } from "../utils/time.ts";
-import { DialogCacheGuard, makeCacheSessionKey } from "./cache-guard.ts";
 import { ConversationCompactor } from "./compactor.ts";
+import type { PlannedOutput, RawOutputUnit } from "./dispatch.ts";
 import {
   agentOutputSchema,
   computeReplyPaceDelayMs,
-  resolveOutputDispatches,
-  validateOutputUnits,
+  planOutputUnits,
 } from "./dispatch.ts";
 import { runChatToolLoop } from "./loop.ts";
 import { ModelIds } from "./model-ids.ts";
-import { buildStaticSystemPrompt, resultsAsText } from "./prompt.ts";
+import { buildStaticSystemPrompt } from "./prompt.ts";
 import type { SubagentRegistry } from "./subagents/index.ts";
 import { createDefaultSubagentRegistry } from "./subagents/index.ts";
 
-const MAX_REQUEST_MESSAGE_CHARS = 3000;
-const MAX_CONTEXT_MESSAGE_CHARS = 600;
+const ROLE_RANK: Record<AccessRole, number> = { guest: 0, member: 1, admin: 2 };
+const MAX_PERSISTED_TOOL_CHARS = 1500;
 
-function truncateForModel(text: string, limit: number): string {
-  if (text.length <= limit) {
-    return text;
-  }
+const truncate = (text: string, limit: number): string =>
+  text.length <= limit
+    ? text
+    : `${text.slice(0, limit)}…[原长 ${text.length} 字，已截断前 ${limit} 字]`;
 
-  return `${text.slice(0, limit)}…[消息过长，原长 ${text.length} 字，已截断前 ${limit} 字]`;
-}
+const clipTapeMessages = (messages: readonly TurnMessage[]): TurnMessage[] =>
+  messages.map((m) =>
+    m.role === "tool" && m.content.length > MAX_PERSISTED_TOOL_CHARS
+      ? {
+          ...m,
+          content: `${m.content.slice(0, MAX_PERSISTED_TOOL_CHARS)}…[已截断工具输出，原长 ${m.content.length} 字]`,
+        }
+      : m,
+  );
 
 export class BerryAgent {
   #services: AgentServices;
   #mainTools: ToolRegistry;
   #compactor: ConversationCompactor;
   #logger = new Logger("agent");
-  #cacheGuard = new DialogCacheGuard();
 
   constructor(
     services: AgentServices,
-    options: {
-      subagents?: SubagentRegistry;
-      mainTools?: ToolRegistry;
-    } = {},
+    options: { subagents?: SubagentRegistry; mainTools?: ToolRegistry } = {},
   ) {
     this.#services = services;
     const subagents = options.subagents ?? createDefaultSubagentRegistry();
@@ -66,84 +68,51 @@ export class BerryAgent {
   public async invoke(
     input: UnifiedInput,
     options?: { jobId?: number | null },
-  ): Promise<{
-    units: OutputUnit[];
-    mutated: boolean;
-  }> {
+  ): Promise<{ units: OutputUnit[]; mutated: boolean }> {
     const { store, gateway, media, directory } = this.#services;
     const settings = this.#services.getSettings();
-    const [allChats, head, drainedResults, recentSenders] = await Promise.all([
-      store.chats.list(),
-      store.conversations.open(),
-      store.conversations.drainPendingResults(),
-      store.messages.recentSenderIds(500),
-    ]);
-    const chat = allChats.find((c) => c.chatKey === input.chatKey) ?? null;
-    const feedText = resultsAsText(drainedResults);
-    const ids = new ModelIds().seedChats(allChats).seedUsers(recentSenders);
-    const chatRef =
-      input.kind === "group"
-        ? ids.groupRef(input.chatId)
-        : ids.userRef(input.chatId);
+    const isGroup = input.kind === "group";
 
-    const requestMessages = (
-      await store.messages.getByIds(input.triggerMessageIds)
-    ).filter((m) => m.recalledAt === null && m.id > head.afterMessageId);
+    // Wave 1: independent reads.
+    const [
+      allChats,
+      head,
+      recentSenders,
+      rawTriggers,
+      stickerCatalog,
+      botProfile,
+    ] = await Promise.all([
+      store.chats.list(),
+      store.conversations.head(),
+      store.messages.recentSenderIds(200),
+      store.messages.getByIds(input.triggerMessageIds),
+      store.stickers.searchApproved("", 12),
+      isGroup && gateway.configured && settings.bot.botQQ
+        ? gateway
+            .getGroupMemberProfile(input.chatId, settings.bot.botQQ)
+            .catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const requestMessages = rawTriggers.filter(
+      (m) => m.recalledAt === null && m.id > head.afterMessageId,
+    );
 
     if (input.source === "qq_batch" && requestMessages.length === 0) {
       return { units: [], mutated: false };
     }
 
-    const quotedMessages: MessageRecord[] = [];
-    const seenQuotedIds = new Set<number>(requestMessages.map((m) => m.id));
-
-    for (const reqMsg of requestMessages) {
-      let currentReplyId = reqMsg.replyToMessageId;
-
-      for (let hop = 0; hop < 2 && currentReplyId; hop++) {
-        const quoted = await store.messages.findByOnebotId(
-          input.chatKey,
-          currentReplyId,
-        );
-
-        if (quoted?.recalledAt !== null) {
-          break;
-        }
-
-        if (!seenQuotedIds.has(quoted.id)) {
-          seenQuotedIds.add(quoted.id);
-          quotedMessages.push(quoted);
-        }
-
-        currentReplyId = quoted.replyToMessageId;
-      }
-    }
-
+    const chat = allChats.find((c) => c.chatKey === input.chatKey) ?? null;
+    const ids = new ModelIds().seedChats(allChats).seedUsers(recentSenders);
     const requestIdSet = new Set(requestMessages.map((m) => m.id));
-
-    await gateway.warmChatHistory(input.kind, input.chatId, 100);
-
-    const recentContext =
-      requestIdSet.size === 0
-        ? await store.messages.recent(input.chatKey, 12, {
-            afterId: head.afterMessageId,
-          })
-        : (
-            await store.messages.recent(input.chatKey, 20 + requestIdSet.size, {
-              afterId: head.afterMessageId,
-            })
-          )
-            .filter((m) => !requestIdSet.has(m.id))
-            .slice(-20);
-
-    const isSystemSource =
+    const isSystem =
       input.source === "admin_inject" || input.source === "schedule";
 
     const speakerMap = new Map<string, string>();
 
-    for (const msg of requestMessages) {
-      if (!speakerMap.has(msg.userId)) {
-        speakerMap.set(msg.userId, msg.senderName);
+    for (const m of requestMessages) {
+      if (!speakerMap.has(m.userId)) {
+        speakerMap.set(m.userId, m.senderName);
       }
     }
 
@@ -151,218 +120,176 @@ export class BerryAgent {
       speakerMap.set(input.senderId, input.senderName ?? input.senderId);
     }
 
-    const resolvedSpeakers: {
-      userId: string;
-      displayName: string;
-      identity: DirectoryUser | null;
-      role: AccessRole;
-    }[] = await Promise.all(
-      [...speakerMap.entries()].map(async ([userId, displayName]) => {
-        const identity = await directory.byQQ(userId).catch(() => null);
-        const speakerRole = resolveAccessRole({
-          userId,
-          adminQQs: settings.policy.adminQQs,
-          permissions: identity?.permissions,
-          isSystemSource,
-        });
+    const speakerEntries = [...speakerMap.entries()];
+    const speakerIds = speakerEntries.map(([uid]) => uid);
 
-        return { userId, displayName, identity, role: speakerRole };
-      }),
-    );
+    // Wave 2: quotes, recent context, speaker identities/profiles, memories, impressions, media wait.
+    const [
+      quotedMessages,
+      recentContext,
+      resolvedSpeakers,
+      speakerProfiles,
+      memIndex,
+      impressionsByUser,
+    ] = await Promise.all([
+      this.#loadQuotes(input.chatKey, requestMessages, requestIdSet),
+      this.#loadRecent(input, head.afterMessageId, requestIdSet),
+      Promise.all(
+        speakerEntries.map(async ([userId, displayName]) => {
+          const identity = await directory.byQQ(userId).catch(() => null);
 
-    const roleRank: Record<AccessRole, number> = {
-      guest: 0,
-      member: 1,
-      admin: 2,
-    };
+          return {
+            userId,
+            displayName,
+            identity,
+            role: resolveAccessRole({
+              userId,
+              adminQQs: settings.policy.adminQQs,
+              permissions: identity?.permissions,
+              isSystemSource: isSystem,
+            }),
+          };
+        }),
+      ),
+      isGroup && gateway.configured
+        ? Promise.all(
+            speakerIds.map((uid) =>
+              gateway
+                .getGroupMemberProfile(input.chatId, uid)
+                .catch(() => null),
+            ),
+          )
+        : Promise.resolve(speakerIds.map(() => null)),
+      store.memories.index(input.chatKey, speakerIds),
+      store.impressions.getMany(speakerIds),
+      media.waitForMessages(requestMessages.map((m) => m.id)),
+    ]);
+
     const role: AccessRole =
       resolvedSpeakers.length === 0
         ? resolveAccessRole({
             userId: null,
             adminQQs: settings.policy.adminQQs,
-            permissions: undefined,
-            isSystemSource,
+            isSystemSource: isSystem,
           })
         : resolvedSpeakers.reduce<AccessRole>(
-            (lowest, item) =>
-              roleRank[item.role] < roleRank[lowest] ? item.role : lowest,
+            (low, s) => (ROLE_RANK[s.role] < ROLE_RANK[low] ? s.role : low),
             resolvedSpeakers[0]!.role,
           );
-
     const multiSpeaker = resolvedSpeakers.length > 1;
     const singleSpeaker = multiSpeaker ? null : (resolvedSpeakers[0] ?? null);
     const speakerQQ = singleSpeaker?.userId ?? null;
-    const speakerName = singleSpeaker?.displayName ?? null;
-    const identityUser = singleSpeaker?.identity ?? null;
-    const speakerRoleByUserId = new Map(
-      resolvedSpeakers.map((item) => [item.userId, item.role]),
+    const roleByUid = new Map(resolvedSpeakers.map((s) => [s.userId, s.role]));
+    const profileByUid = new Map(
+      speakerIds.flatMap((uid, i) =>
+        speakerProfiles[i] ? [[uid, speakerProfiles[i]]] : [],
+      ),
     );
 
-    const speakerGroupProfiles = new Map<
-      string,
-      { role: "owner" | "admin" | "member"; title: string | null }
-    >();
-    let botGroupRole: "owner" | "admin" | "member" | null = null;
+    if (quotedMessages.length > 0) {
+      await media.waitForMessages(quotedMessages.map((m) => m.id));
+    }
 
-    if (input.kind === "group" && gateway.configured) {
-      const [botProfile, ...memberProfiles] = await Promise.all([
-        settings.bot.botQQ
-          ? gateway
-              .getGroupMemberProfile(input.chatId, settings.bot.botQQ)
-              .catch(() => null)
-          : Promise.resolve(null),
-        ...resolvedSpeakers.map((item) =>
-          gateway
-            .getGroupMemberProfile(input.chatId, item.userId)
-            .catch(() => null),
-        ),
-      ]);
+    const visibleMsgs = [
+      ...requestMessages,
+      ...quotedMessages,
+      ...recentContext,
+    ];
+    const mentionQQs = new Set<string>();
 
-      botGroupRole = botProfile?.role ?? null;
-      for (const [index, item] of resolvedSpeakers.entries()) {
-        const profile = memberProfiles[index];
+    for (const msg of visibleMsgs) {
+      for (const seg of msg.segments) {
+        const qq = seg.type === "at" ? String(seg.data.qq ?? "").trim() : "";
 
-        if (profile) {
-          speakerGroupProfiles.set(item.userId, {
-            role: profile.role,
-            title: profile.title,
-          });
+        if (qq && /^\d+$/.test(qq)) {
+          mentionQQs.add(qq);
         }
       }
     }
 
-    const formatSpeakerProfile = (item: (typeof resolvedSpeakers)[number]) => {
-      const groupProfile = speakerGroupProfiles.get(item.userId);
+    // Wave 3: role-scoped Tape view + enrichment + mention names in parallel.
+    const [conversation, enrichedText, knownNames] = await Promise.all([
+      store.conversations.buildView({ role, chatKey: input.chatKey }),
+      media.enrichMessagesText(input.chatKey, visibleMsgs, ids),
+      mentionQQs.size > 0
+        ? media.resolveUserNames(input.chatKey, mentionQQs, visibleMsgs)
+        : Promise.resolve(new Map<string, string>()),
+    ]);
+
+    for (const m of visibleMsgs) {
+      if (!m.isBot && m.senderName.trim() && !knownNames.has(m.userId)) {
+        knownNames.set(m.userId, m.senderName.trim());
+      }
+    }
+
+    for (const s of resolvedSpeakers) {
+      if (s.displayName.trim() && !knownNames.has(s.userId)) {
+        knownNames.set(s.userId, s.displayName.trim());
+      }
+    }
+
+    const matchedJargon = await store.jargon.matchInText(
+      visibleMsgs.map((m) => enrichedText.get(m.id) ?? m.text).join("\n"),
+      8,
+    );
+
+    const fmtSpeaker = (
+      s: {
+        userId: string;
+        displayName: string;
+        identity: DirectoryUser | null;
+        role: AccessRole;
+      },
+      withImp: boolean,
+    ) => {
+      const gp = profileByUid.get(s.userId);
+      const imp = withImp
+        ? impressionsByUser.get(s.userId)?.impression
+        : undefined;
 
       return {
-        userRef: ids.userRef(item.userId),
-        displayName: item.displayName,
-        role: item.role,
-        ...(groupProfile ? { qqGroupRole: groupProfile.role } : {}),
-        ...(groupProfile?.title ? { qqGroupTitle: groupProfile.title } : {}),
-        keycloak: item.identity
+        userRef: ids.userRef(s.userId),
+        displayName: s.displayName,
+        role: s.role,
+        ...(gp ? { qqGroupRole: gp.role } : {}),
+        ...(gp?.title ? { qqGroupTitle: gp.title } : {}),
+        ...(imp ? { impression: imp } : {}),
+        keycloak: s.identity
           ? {
               bound: true,
-              admitted: item.identity.permissions.admitted,
-              subject: item.identity.subject,
-              name: item.identity.name,
-              departments: item.identity.permissions.accessDepartments,
-              positions: item.identity.permissions.positions.map(
-                (p) => p.label,
-              ),
+              admitted: s.identity.permissions.admitted,
+              subject: s.identity.subject,
+              name: s.identity.name,
+              departments: s.identity.permissions.accessDepartments,
+              positions: s.identity.permissions.positions.map((p) => p.label),
             }
           : { bound: false, admitted: false },
       };
     };
 
-    // Permission-filtered Tape view: admin sees global Tape, others see current chat only.
-    const [conversation, baseMemoryIndex] = await Promise.all([
-      store.conversations.buildView({ role, chatKey: input.chatKey }),
-      store.memories.index(input.chatKey, speakerQQ ?? undefined),
-    ]);
-    const memoryIndex = multiSpeaker
-      ? {
-          global: baseMemoryIndex.global,
-          chat: baseMemoryIndex.chat,
-          user: (
-            await Promise.all(
-              resolvedSpeakers.map(async (item) => {
-                const idx = await store.memories.index(
-                  input.chatKey,
-                  item.userId,
-                );
-
-                return idx.user.map((entry) => ({
-                  userRef: ids.userRef(item.userId),
-                  ...entry,
-                }));
-              }),
-            )
-          ).flat(),
-        }
-      : baseMemoryIndex;
-
-    await media.waitForMessages([
-      ...requestMessages.map((m) => m.id),
-      ...quotedMessages.map((m) => m.id),
-    ]);
-    const allVisibleMessages = [
-      ...requestMessages,
-      ...quotedMessages,
-      ...recentContext,
-    ];
-    const mentionUserIds = new Set<string>();
-
-    for (const msg of allVisibleMessages) {
-      for (const seg of msg.segments) {
-        if (seg.type !== "at") {
-          continue;
-        }
-
-        const qq = String(seg.data.qq ?? "").trim();
-
-        if (qq && qq !== "all" && /^\d+$/.test(qq)) {
-          mentionUserIds.add(qq);
-        }
-      }
-    }
-
-    const [enrichedText, knownUserNames] = await Promise.all([
-      media.enrichMessagesText(input.chatKey, allVisibleMessages, ids),
-      mentionUserIds.size > 0
-        ? media.resolveUserNames(
-            input.chatKey,
-            mentionUserIds,
-            allVisibleMessages,
-          )
-        : Promise.resolve(new Map<string, string>()),
-    ]);
-
-    for (const msg of allVisibleMessages) {
-      if (
-        !msg.isBot &&
-        msg.senderName.trim() &&
-        !knownUserNames.has(msg.userId)
-      ) {
-        knownUserNames.set(msg.userId, msg.senderName.trim());
-      }
-    }
-
-    for (const speaker of resolvedSpeakers) {
-      if (speaker.displayName.trim() && !knownUserNames.has(speaker.userId)) {
-        knownUserNames.set(speaker.userId, speaker.displayName.trim());
-      }
-    }
-
-    const mapMessage = (
-      msg: MessageRecord,
+    const mapMsg = (
+      m: MessageRecord,
       opts: { includeRole?: boolean; maxChars?: number } = {},
     ) => {
-      const rawText = enrichedText.get(msg.id) ?? msg.text;
-      const limit = opts.maxChars ?? MAX_REQUEST_MESSAGE_CHARS;
-      const mentions = extractMessageMentions(
-        msg.segments,
-        settings.bot.botQQ,
-        { ids, userNames: knownUserNames },
-      );
+      const mentions = extractMessageMentions(m.segments, settings.bot.botQQ, {
+        ids,
+        userNames: knownNames,
+      });
 
       return {
-        id: msg.id,
-        quoteRef: ids.messageRef(msg.onebotMessageId, msg.chatKey),
-        ...(msg.replyToMessageId
+        id: m.id,
+        quoteRef: ids.messageRef(m.onebotMessageId, m.chatKey),
+        ...(m.replyToMessageId
           ? {
-              replyToQuoteRef: ids.messageRef(
-                msg.replyToMessageId,
-                msg.chatKey,
-              ),
+              replyToQuoteRef: ids.messageRef(m.replyToMessageId, m.chatKey),
             }
           : {}),
-        userRef: ids.userRef(msg.userId),
-        senderName: msg.isBot ? "树莓娘(bot)" : msg.senderName,
-        ...(opts.includeRole && speakerRoleByUserId.has(msg.userId)
-          ? { role: speakerRoleByUserId.get(msg.userId) }
+        userRef: ids.userRef(m.userId),
+        senderName: m.isBot ? "树莓娘(bot)" : m.senderName,
+        ...(opts.includeRole && roleByUid.has(m.userId)
+          ? { role: roleByUid.get(m.userId) }
           : {}),
-        mentionedBot: msg.mentionedBot,
+        mentionedBot: m.mentionedBot,
         ...(mentions.mentionedAll ? { mentionedAll: true } : {}),
         ...(mentions.mentionedUsers.length > 0
           ? {
@@ -372,9 +299,33 @@ export class BerryAgent {
               })),
             }
           : {}),
-        text: truncateForModel(rawText, limit),
-        time: formatDateTime(msg.sentAt, settings.bot.timezone),
+        text: truncate(enrichedText.get(m.id) ?? m.text, opts.maxChars ?? 3000),
+        time: formatDateTime(m.sentAt, settings.bot.timezone),
       };
+    };
+
+    const coreEnvelope = {
+      now: formatDateTime(Date.now(), settings.bot.timezone),
+      source: input.source,
+      chat: {
+        kind: input.kind,
+        targetRef: isGroup
+          ? ids.groupRef(input.chatId)
+          : ids.userRef(input.chatId),
+        title: chat?.title ?? "",
+        ...(botProfile?.role ? { botQqGroupRole: botProfile.role } : {}),
+      },
+      speaker: singleSpeaker ? fmtSpeaker(singleSpeaker, false) : null,
+      ...(multiSpeaker
+        ? { speakers: resolvedSpeakers.map((s) => fmtSpeaker(s, false)) }
+        : {}),
+      requestMessages: requestMessages.map((m) =>
+        mapMsg(m, { includeRole: multiSpeaker }),
+      ),
+      ...(quotedMessages.length > 0
+        ? { quotedMessages: quotedMessages.map((m) => mapMsg(m)) }
+        : {}),
+      ...(input.content ? { instruction: input.content } : {}),
     };
 
     const knownGroups = allChats
@@ -385,51 +336,6 @@ export class BerryAgent {
       )
       .map((c) => ({ targetRef: ids.groupRef(c.chatId), title: c.title }));
 
-    const coreEnvelope = {
-      now: formatDateTime(Date.now(), settings.bot.timezone),
-      source: input.source,
-      chat: {
-        kind: input.kind,
-        targetRef: chatRef,
-        title: chat?.title ?? "",
-        ...(botGroupRole ? { botQqGroupRole: botGroupRole } : {}),
-      },
-      speaker: singleSpeaker ? formatSpeakerProfile(singleSpeaker) : null,
-      ...(multiSpeaker
-        ? { speakers: resolvedSpeakers.map(formatSpeakerProfile) }
-        : {}),
-      requestMessages: requestMessages.map((msg) =>
-        mapMessage(msg, { includeRole: multiSpeaker }),
-      ),
-      ...(quotedMessages.length > 0
-        ? { quotedMessages: quotedMessages.map((msg) => mapMessage(msg)) }
-        : {}),
-      ...(input.content ? { instruction: input.content } : {}),
-    };
-
-    const jargonHaystack = [
-      ...requestMessages,
-      ...quotedMessages,
-      ...recentContext,
-    ]
-      .map((m) => enrichedText.get(m.id) ?? m.text)
-      .join("\n");
-    const [matchedJargon, impressionsByUser, stickerCatalog] =
-      await Promise.all([
-        store.jargon.matchInText(jargonHaystack, 8),
-        store.impressions.getMany(resolvedSpeakers.map((item) => item.userId)),
-        store.stickers.searchApproved("", 20),
-      ]);
-    const withImpression = <T extends Record<string, unknown>>(
-      profile: T,
-      userId: string,
-    ) => {
-      const imp = impressionsByUser.get(userId)?.impression;
-
-      return imp ? { ...profile, impression: imp } : profile;
-    };
-
-    // Transient context + memory index + structured handoff are sent for this turn only.
     const fullTurnPayload = {
       ...coreEnvelope,
       chat: {
@@ -438,16 +344,9 @@ export class BerryAgent {
           ? { styleHint: chat.stylePrompt.trim() }
           : {}),
       },
-      speaker:
-        coreEnvelope.speaker && singleSpeaker
-          ? withImpression(coreEnvelope.speaker, singleSpeaker.userId)
-          : coreEnvelope.speaker,
-      ...(multiSpeaker && coreEnvelope.speakers
-        ? {
-            speakers: resolvedSpeakers.map((item, idx) =>
-              withImpression(coreEnvelope.speakers![idx]!, item.userId),
-            ),
-          }
+      speaker: singleSpeaker ? fmtSpeaker(singleSpeaker, true) : null,
+      ...(multiSpeaker
+        ? { speakers: resolvedSpeakers.map((s) => fmtSpeaker(s, true)) }
         : {}),
       ...(matchedJargon.length > 0 ? { jargonHints: matchedJargon } : {}),
       ...(stickerCatalog.items.length > 0
@@ -470,47 +369,58 @@ export class BerryAgent {
             },
           }
         : {}),
-      recentContext: recentContext.map((msg) =>
-        mapMessage(msg, { maxChars: MAX_CONTEXT_MESSAGE_CHARS }),
-      ),
+      recentContext: recentContext.map((m) => mapMsg(m, { maxChars: 600 })),
       ...(knownGroups.length > 0 ? { knownGroups } : {}),
-      memoryIndex,
+      memoryIndex: {
+        global: memIndex.global,
+        chat: memIndex.chat,
+        user: multiSpeaker
+          ? resolvedSpeakers.flatMap((s) =>
+              (memIndex.users[s.userId] ?? []).map((e) => ({
+                userRef: ids.userRef(s.userId),
+                ...e,
+              })),
+            )
+          : memIndex.user,
+      },
     };
 
-    const userContent = feedText
-      ? `${feedText}\n\n${JSON.stringify(fullTurnPayload)}`
-      : JSON.stringify(fullTurnPayload);
-    const cleanUserContent = feedText
-      ? `${feedText}\n\n${JSON.stringify(coreEnvelope)}`
-      : JSON.stringify(coreEnvelope);
-
-    let forkSnapshot: TurnMessage[] = [...conversation.messages];
-    const toolContext: ToolContext = {
+    const toolCtx: ToolContext = {
       services: this.#services,
       actor: {
         chatKey: input.chatKey,
         senderQQ: speakerQQ,
-        actorSubject: identityUser?.subject ?? null,
+        actorSubject: singleSpeaker?.identity?.subject ?? null,
         actorName: multiSpeaker
-          ? resolvedSpeakers.map((item) => item.displayName).join(" / ")
-          : (identityUser?.name ?? speakerName),
+          ? resolvedSpeakers.map((s) => s.displayName).join(" / ")
+          : (singleSpeaker?.identity?.name ??
+            singleSpeaker?.displayName ??
+            null),
         role,
         ...(multiSpeaker ? { multiSpeaker: true } : {}),
         triggerMessageId: requestMessages.at(-1)?.id ?? null,
       },
       ids,
-      getForkHistory: () => forkSnapshot,
       trace: {
         jobId: options?.jobId ?? null,
         messageIds: requestMessages.map((m) => m.id),
       },
     };
 
-    const systemPrompt = buildStaticSystemPrompt({
-      personaPrompt: settings.bot.personaPrompt,
-      appearance: settings.bot.appearance,
-      capabilities: this.#mainTools.describeCapabilities(this.#services),
-    });
+    const planCtx = {
+      store,
+      ids,
+      input,
+      requestMessages,
+      speakerQQ,
+      role,
+      botQQ: settings.bot.botQQ,
+      isGroupAllowed: (groupId: string) => isGroupAllowed(settings, groupId),
+      userNames: knownNames,
+    };
+    const cachedPlan: {
+      entry: { raw: readonly RawOutputUnit[]; plan: PlannedOutput } | null;
+    } = { entry: null };
 
     const result = await runChatToolLoop({
       purpose: "dialog",
@@ -519,110 +429,75 @@ export class BerryAgent {
       messageIds: requestMessages.map((m) => m.id),
       settings,
       store,
-      systemPrompt,
+      systemPrompt: buildStaticSystemPrompt({
+        personaPrompt: settings.bot.personaPrompt,
+        appearance: settings.bot.appearance,
+        capabilities: this.#mainTools.describeCapabilities(this.#services),
+      }),
       history: conversation.messages,
-      userContent,
-      tools: this.#mainTools.resolve(toolContext),
+      userContent: JSON.stringify(fullTurnPayload),
+      tools: this.#mainTools.resolve(toolCtx),
       maxRounds: 12,
       outputSchema: agentOutputSchema,
-      validateOutput: (output) =>
-        validateOutputUnits(output.units, {
-          store,
-          ids,
-          input,
-          role,
-          isGroupAllowed: (groupId) => isGroupAllowed(settings, groupId),
-        }),
-      thinkingEffort: resolveThinkingEffort(settings, "dialog"),
-      cacheGuard: this.#cacheGuard,
-      cacheSessionKey: makeCacheSessionKey(
-        conversation.sessionId,
-        conversation.summary,
-        conversation.scopedToChat ? input.chatKey : "global",
-      ),
-      onBeforeToolBatch: (completedHistory) => {
-        forkSnapshot = completedHistory;
+      validateOutput: async (output) => {
+        const plan = await planOutputUnits(output.units, planCtx);
+
+        cachedPlan.entry = { raw: output.units, plan };
+
+        return plan.retryIssue;
       },
+      thinkingEffort: resolveThinkingEffort(settings, "dialog"),
     });
 
-    const { dispatches: plannedDispatches, errors: dispatchErrors } =
-      await resolveOutputDispatches(result.structured.units, {
-        store,
-        ids,
-        input,
-        requestMessages,
-        speakerQQ,
-        role,
-        botQQ: settings.bot.botQQ,
-        userNames: knownUserNames,
-      });
+    const plan =
+      cachedPlan.entry?.raw === result.structured.units
+        ? cachedPlan.entry.plan
+        : await planOutputUnits(result.structured.units, planCtx);
 
-    for (const detail of dispatchErrors) {
+    for (const detail of plan.errors) {
       this.#logger.warn("Dropped output unit during dispatch", {
         chatKey: input.chatKey,
         detail,
-      });
-      await store.conversations.pushOutputResult({
-        module: "qq_gateway",
-        status: "error",
-        detail,
-        createdAt: Date.now(),
       });
     }
 
     const pacedChats = new Set<string>();
 
-    for (const dispatch of plannedDispatches) {
-      if (
-        (dispatch.unit.kind === "qq_reply" ||
-          dispatch.unit.kind === "qq_image") &&
-        pacedChats.has(dispatch.targetChatKey)
-      ) {
-        const paceText =
-          dispatch.unit.kind === "qq_reply"
-            ? dispatch.unit.text
-            : (dispatch.unit.summary ?? "");
-        const waitMs = computeReplyPaceDelayMs(
-          paceText,
+    for (const { targetChatKey, unit } of plan.dispatches) {
+      const paced = unit.kind === "qq_reply" || unit.kind === "qq_image";
+
+      if (paced && pacedChats.has(targetChatKey)) {
+        const ms = computeReplyPaceDelayMs(
+          unit.kind === "qq_reply" ? unit.text : (unit.summary ?? ""),
           settings.bot.replyPaceMinMs,
           settings.bot.replyPaceMaxMs,
         );
 
-        if (waitMs > 0) {
-          await delay(waitMs);
+        if (ms > 0) {
+          await delay(ms);
         }
       }
 
-      await gateway.dispatchUnit(
-        dispatch.targetChatKey,
-        dispatch.unit,
-        settings.bot.botQQ,
-      );
-
-      if (
-        dispatch.unit.kind === "qq_reply" ||
-        dispatch.unit.kind === "qq_image"
-      ) {
-        pacedChats.add(dispatch.targetChatKey);
+      await gateway.dispatchUnit(targetChatKey, unit, settings.bot.botQQ);
+      if (paced) {
+        pacedChats.add(targetChatKey);
       }
     }
 
-    const units = plannedDispatches.map((d) => d.unit);
+    const units = plan.dispatches.map((d) => d.unit);
 
-    // Persist clean turn ONLY when we spoke or changed state (anti-pollution).
     if (units.length > 0 || result.mutated) {
-      const persistedUser: TurnMessage = {
-        role: "user",
-        content: cleanUserContent,
-      };
       const updated = await store.conversations.appendTurn(
         conversation.sessionId,
-        [persistedUser, ...result.turnMessages],
+        [
+          { role: "user", content: JSON.stringify(coreEnvelope) },
+          ...clipTapeMessages(result.turnMessages),
+        ],
         { chatKey: input.chatKey },
       );
 
       if (updated) {
-        await this.#compactor.maybeCompact(settings, result.lastPromptTokens);
+        this.#compactor.schedule(settings, result.lastPromptTokens);
       }
     }
 
@@ -633,5 +508,62 @@ export class BerryAgent {
     });
 
     return { units, mutated: result.mutated };
+  }
+
+  async #loadQuotes(
+    chatKey: UnifiedInput["chatKey"],
+    requests: readonly MessageRecord[],
+    seen: ReadonlySet<number>,
+  ): Promise<MessageRecord[]> {
+    const out: MessageRecord[] = [];
+    const seenIds = new Set(seen);
+    let frontier = requests
+      .map((m) => m.replyToMessageId)
+      .filter((id): id is string => Boolean(id));
+
+    for (let hop = 0; hop < 2 && frontier.length > 0; hop++) {
+      const found = await this.#services.store.messages.findByOnebotIds(
+        chatKey,
+        frontier,
+      );
+      const next: string[] = [];
+
+      for (const id of frontier) {
+        const msg = found.get(id);
+
+        if (msg?.recalledAt !== null || seenIds.has(msg.id)) {
+          continue;
+        }
+
+        seenIds.add(msg.id);
+        out.push(msg);
+        if (msg.replyToMessageId) {
+          next.push(msg.replyToMessageId);
+        }
+      }
+
+      frontier = next;
+    }
+
+    return out;
+  }
+
+  async #loadRecent(
+    input: UnifiedInput,
+    afterId: number,
+    requestIds: ReadonlySet<number>,
+  ): Promise<MessageRecord[]> {
+    const { store, gateway } = this.#services;
+    const limit = requestIds.size === 0 ? 12 : 20 + requestIds.size;
+    let rows = await store.messages.recent(input.chatKey, limit, { afterId });
+
+    if (rows.length < 6 && gateway.configured) {
+      await gateway.warmChatHistory(input.kind, input.chatId, 100);
+      rows = await store.messages.recent(input.chatKey, limit, { afterId });
+    }
+
+    return requestIds.size === 0
+      ? rows
+      : rows.filter((m) => !requestIds.has(m.id)).slice(-20);
   }
 }

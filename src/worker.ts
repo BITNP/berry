@@ -1,26 +1,33 @@
-import type { JobRegistry } from "./jobs/registry.ts";
+import type { JobCatalog } from "./jobs.ts";
 import type { Store } from "./store/index.ts";
-import type { JobKind, JobRecord } from "./types.ts";
+import type { JobLane, JobRecord } from "./types.ts";
 import { Logger } from "./utils/logger.ts";
 import { errorMessage } from "./utils/time.ts";
 
-const GATE_LANE_CONCURRENCY = 6;
-const GATE_MAX_PER_CHAT = 1;
-const DIALOG_LANE_CONCURRENCY = 8;
-const DIALOG_MAX_PER_CHAT = 1;
-const BACKGROUND_LANE_CONCURRENCY = 6;
+interface LaneConfig {
+  lane: JobLane;
+  concurrency: number;
+  serializePerChat: boolean;
+}
+
+const LANES: readonly LaneConfig[] = [
+  { lane: "gate", concurrency: 6, serializePerChat: true },
+  { lane: "dialog", concurrency: 8, serializePerChat: true },
+  { lane: "background", concurrency: 6, serializePerChat: false },
+];
 
 export class JobWorker {
   #store: Store;
-  #registry: JobRegistry;
+  #registry: JobCatalog;
   #logger = new Logger("worker");
   #started = false;
   #stopped = false;
-  #running = new Map<string, number>();
+  #runningCount = new Map<JobLane, number>();
+  #activeChats = new Map<JobLane, Set<string>>();
   #inFlight = new Set<Promise<void>>();
-  #timer: ReturnType<typeof setInterval> | null = null;
+  #wakeTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(store: Store, registry: JobRegistry) {
+  constructor(store: Store, registry: JobCatalog) {
     this.#store = store;
     this.#registry = registry;
   }
@@ -33,10 +40,6 @@ export class JobWorker {
     this.#started = true;
     this.#stopped = false;
     this.wake();
-    if (!this.#timer) {
-      this.#timer = setInterval(() => this.wake(), 500);
-      this.#timer.unref();
-    }
   }
 
   public wake(): void {
@@ -44,33 +47,16 @@ export class JobWorker {
       return;
     }
 
-    // Run gate, dialog, and background lanes concurrently across distinct chats,
-    // while serializing gate and dialog per chatKey so bursts coalesce cleanly
-    // and each turn sees the prior turn's sent reply and Tape (preventing
-    // concurrent duplicate replies/pokes). Slow work runs in the background lane.
-    this.#spawnLane(
-      "gate",
-      this.#registry.kindsForLane("gate"),
-      GATE_LANE_CONCURRENCY,
-      GATE_MAX_PER_CHAT,
-    );
-    this.#spawnLane(
-      "dialog",
-      this.#registry.kindsForLane("dialog"),
-      DIALOG_LANE_CONCURRENCY,
-      DIALOG_MAX_PER_CHAT,
-    );
-    this.#spawnLane(
-      "background",
-      this.#registry.kindsForLane("background"),
-      BACKGROUND_LANE_CONCURRENCY,
-      undefined,
-    );
+    for (const cfg of LANES) {
+      this.#pumpLane(cfg);
+    }
+
+    this.#scheduleNextWake();
   }
 
   public async drainOnce(): Promise<void> {
     while (true) {
-      const job = await this.#store.jobs.claim(
+      const job = this.#store.jobs.claimSync(
         this.#registry.allKinds(),
         Date.now(),
       );
@@ -79,64 +65,78 @@ export class JobWorker {
         return;
       }
 
-      await this.#runOne(job, false);
+      await this.#runOne(job);
     }
   }
 
   public async stop(): Promise<void> {
     this.#started = false;
     this.#stopped = true;
-    if (this.#timer) {
-      clearInterval(this.#timer);
-      this.#timer = null;
-    }
-
+    this.#clearWakeTimer();
     await Promise.all(this.#inFlight);
   }
 
-  #spawnLane(
-    lane: string,
-    kinds: JobKind[],
-    concurrency: number,
-    maxPerChatKey?: number,
-  ): void {
+  #pumpLane(cfg: LaneConfig): void {
+    const kinds = this.#registry.kindsForLane(cfg.lane);
+
     if (kinds.length === 0) {
       return;
     }
 
-    while ((this.#running.get(lane) ?? 0) < concurrency && !this.#stopped) {
-      this.#running.set(lane, (this.#running.get(lane) ?? 0) + 1);
-      const task = this.#drainLane(kinds, maxPerChatKey)
+    let chatSet = this.#activeChats.get(cfg.lane);
+
+    if (!chatSet) {
+      chatSet = new Set();
+      this.#activeChats.set(cfg.lane, chatSet);
+    }
+
+    while (
+      (this.#runningCount.get(cfg.lane) ?? 0) < cfg.concurrency &&
+      !this.#stopped
+    ) {
+      const job = this.#store.jobs.claimSync(kinds, Date.now(), {
+        excludeChatKeys: cfg.serializePerChat ? [...chatSet] : undefined,
+      });
+
+      if (!job) {
+        break;
+      }
+
+      this.#runningCount.set(
+        cfg.lane,
+        (this.#runningCount.get(cfg.lane) ?? 0) + 1,
+      );
+      if (cfg.serializePerChat) {
+        chatSet.add(job.chatKey);
+      }
+
+      const task = this.#runOne(job)
         .catch((error) => {
           this.#logger.warn("Worker lane error", {
-            lane,
+            lane: cfg.lane,
             error: errorMessage(error),
           });
         })
         .finally(() => {
-          this.#running.set(lane, (this.#running.get(lane) ?? 1) - 1);
+          this.#runningCount.set(
+            cfg.lane,
+            Math.max(0, (this.#runningCount.get(cfg.lane) ?? 1) - 1),
+          );
+          if (cfg.serializePerChat) {
+            chatSet.delete(job.chatKey);
+          }
+
           this.#inFlight.delete(task);
+          if (!this.#stopped) {
+            this.wake();
+          }
         });
 
       this.#inFlight.add(task);
     }
   }
 
-  async #drainLane(kinds: JobKind[], maxPerChatKey?: number): Promise<void> {
-    while (!this.#stopped) {
-      const job = await this.#store.jobs.claim(kinds, Date.now(), {
-        maxPerChatKey,
-      });
-
-      if (!job) {
-        return;
-      }
-
-      await this.#runOne(job, true);
-    }
-  }
-
-  async #runOne(job: JobRecord, triggerWake: boolean): Promise<void> {
+  async #runOne(job: JobRecord): Promise<void> {
     const def = this.#registry.get(job.kind);
 
     if (!def) {
@@ -163,10 +163,36 @@ export class JobWorker {
         state: nextState,
         error: msg,
       });
-    } finally {
-      if (triggerWake && !this.#stopped) {
-        this.wake();
-      }
+    }
+  }
+
+  #scheduleNextWake(): void {
+    this.#clearWakeTimer();
+    if (!this.#started || this.#stopped) {
+      return;
+    }
+
+    const nextRunAt = this.#store.jobs.nextPendingRunAt(
+      this.#registry.allKinds(),
+    );
+
+    if (nextRunAt === null) {
+      return;
+    }
+
+    const waitMs = Math.min(60_000, Math.max(20, nextRunAt - Date.now()));
+
+    this.#wakeTimer = setTimeout(() => {
+      this.#wakeTimer = null;
+      this.wake();
+    }, waitMs);
+    this.#wakeTimer.unref();
+  }
+
+  #clearWakeTimer(): void {
+    if (this.#wakeTimer) {
+      clearTimeout(this.#wakeTimer);
+      this.#wakeTimer = null;
     }
   }
 }

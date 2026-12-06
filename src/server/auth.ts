@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 
 import type { H3Event } from "h3";
 import {
@@ -19,9 +19,7 @@ import {
   hasManagementAccess,
   permissionsFromClaims,
 } from "../identity/permissions.ts";
-import type { Store } from "../store/index.ts";
-import type { AdminSession } from "../store/sessions.ts";
-import { constantTimeEquals } from "../utils/crypto.ts";
+import type { AdminSession, Store } from "../store/index.ts";
 import { parseQuery } from "./http.ts";
 
 const loginQuerySchema = Type.Object({
@@ -44,19 +42,18 @@ interface PendingLogin {
   returnTo: string;
 }
 
-function safeReturnTo(raw: string | undefined): string {
-  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) {
-    return "/overview";
-  }
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
 
-  return raw;
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
 }
 
-function claimString(claims: Record<string, unknown>, key: string): string {
-  const value = claims[key];
+const safeReturnTo = (raw: string | undefined): string =>
+  raw?.startsWith("/") && !raw.startsWith("//") ? raw : "/overview";
 
-  return typeof value === "string" ? value : "";
-}
+const claimString = (claims: Record<string, unknown>, key: string): string =>
+  typeof claims[key] === "string" ? claims[key] : "";
 
 export class AdminAuthService {
   #env: EnvConfig;
@@ -110,11 +107,7 @@ export class AdminAuthService {
 
     const token = getCookie(event, SESSION_COOKIE);
 
-    if (!token) {
-      return null;
-    }
-
-    return this.#store.sessions.get(token);
+    return token ? this.#store.sessions.get(token) : null;
   }
 
   public async requireAdmin(event: H3Event): Promise<AdminSession> {
@@ -172,11 +165,7 @@ export class AdminAuthService {
       const verifier = oidc.randomPKCECodeVerifier();
       const challenge = await oidc.calculatePKCECodeChallenge(verifier);
 
-      this.#pending.set(state, {
-        nonce,
-        verifier,
-        returnTo,
-      });
+      this.#pending.set(state, { nonce, verifier, returnTo });
 
       const url = oidc.buildAuthorizationUrl(config, {
         redirect_uri: this.#redirectUri(),
@@ -195,7 +184,6 @@ export class AdminAuthService {
 
   public async callback(event: H3Event): Promise<unknown> {
     const { code, state } = await parseQuery(event, callbackQuerySchema);
-
     const pending = state ? this.#pending.get(state) : undefined;
 
     if (state) {
@@ -218,16 +206,10 @@ export class AdminAuthService {
         expectedNonce: pending.nonce,
         idTokenExpected: true,
       });
-      const rawClaims = tokens.claims();
+      const claims = tokens.claims() as Record<string, unknown> | undefined;
+      const sub = claims ? claimString(claims, "sub") : "";
 
-      if (!rawClaims) {
-        return sendRedirect(event, "/login?error=oidc_failed", 302);
-      }
-
-      const claims = rawClaims as Record<string, unknown>;
-      const sub = claimString(claims, "sub");
-
-      if (!sub) {
+      if (!claims || !sub) {
         return sendRedirect(event, "/login?error=oidc_failed", 302);
       }
 
@@ -284,7 +266,8 @@ export class AdminAuthService {
     }
 
     const issuerUrl = new URL(this.#env.oidcIssuer);
-    const config = await oidc.discovery(
+
+    this.#oidcConfig = await oidc.discovery(
       issuerUrl,
       this.#env.oidcClientId,
       this.#env.oidcClientSecret,
@@ -294,8 +277,6 @@ export class AdminAuthService {
         : undefined,
     );
 
-    this.#oidcConfig = config;
-
-    return config;
+    return this.#oidcConfig;
   }
 }

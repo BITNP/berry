@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Plus, RefreshCw, Sparkles, Trash2 } from "@lucide/vue";
+import { Plus, RefreshCw, Sparkles } from "@lucide/vue";
 import type { DataTableColumns } from "naive-ui";
 import {
   NButton,
@@ -9,7 +9,6 @@ import {
   NFormItem,
   NInput,
   NModal,
-  NPopconfirm,
   NSelect,
   NSpace,
   NSwitch,
@@ -18,11 +17,16 @@ import {
   useMessage,
 } from "naive-ui";
 import { h, onMounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
 
 import { apiFetch } from "../api/client.ts";
 import { useChatOptions } from "../composables/useChatOptions.ts";
+import { useQuerySync } from "../composables/useUrlQuery.ts";
 import { formatTime } from "../utils/format.ts";
+import {
+  renderDeleteButton,
+  renderEditButton,
+  renderRowActions,
+} from "../utils/table.ts";
 
 interface ImpressionRow {
   userId: string;
@@ -33,8 +37,7 @@ interface ImpressionRow {
   updatedAt: number;
 }
 
-const route = useRoute();
-const router = useRouter();
+const { route, replaceQuery } = useQuerySync();
 const message = useMessage();
 const { userOptions } = useChatOptions();
 
@@ -47,36 +50,27 @@ const filterSearch = ref(
 );
 const pickRefreshUserId = ref<string | null>(null);
 
+const modalOpen = ref(false);
+const isEdit = ref(false);
+const form = ref({ userId: "", impression: "", locked: true });
+
 async function loadImpressions() {
   loading.value = true;
 
   try {
-    const params = new URLSearchParams();
+    const kw = filterSearch.value.trim();
 
-    if (filterSearch.value.trim()) {
-      params.set("search", filterSearch.value.trim());
-    }
-
-    const qs = params.toString();
-    const res = await apiFetch<{ items: ImpressionRow[] }>(
-      `/api/admin/impressions${qs ? `?${qs}` : ""}`,
-    );
-
-    items.value = res.items;
+    items.value = (
+      await apiFetch<{ items: ImpressionRow[] }>(
+        `/api/admin/impressions${kw ? `?search=${encodeURIComponent(kw)}` : ""}`,
+      )
+    ).items;
   } catch (err) {
     message.error(err instanceof Error ? err.message : "加载成员印象失败");
   } finally {
     loading.value = false;
   }
 }
-
-const modalOpen = ref(false);
-const isEdit = ref(false);
-const form = ref({
-  userId: "",
-  impression: "",
-  locked: true,
-});
 
 function openCreate() {
   isEdit.value = false;
@@ -129,9 +123,7 @@ async function handleRefresh(userId: string) {
   try {
     await apiFetch(
       `/api/admin/impressions/${encodeURIComponent(userId)}/refresh`,
-      {
-        method: "POST",
-      },
+      { method: "POST" },
     );
     message.success("已提炼最新成员印象");
     await loadImpressions();
@@ -162,11 +154,10 @@ const columns: DataTableColumns<ImpressionRow> = [
     ellipsis: { tooltip: true },
     render: (row) => {
       const name = row.displayName.trim();
-      const hasDistinctName = Boolean(name && name !== row.userId);
 
       return h("span", [
         h("span", { class: "mono tabular" }, row.userId),
-        ...(hasDistinctName ? [" ", name] : []),
+        ...(name && name !== row.userId ? [" ", name] : []),
       ]);
     },
   },
@@ -213,7 +204,7 @@ const columns: DataTableColumns<ImpressionRow> = [
     key: "actions",
     width: 165,
     render: (row) =>
-      h(NSpace, { size: 4, wrap: false }, () => [
+      renderRowActions([
         h(
           NButton,
           {
@@ -224,46 +215,16 @@ const columns: DataTableColumns<ImpressionRow> = [
               void handleRefresh(row.userId);
             },
           },
-          {
-            icon: () => h(Sparkles, { size: 12 }),
-            default: () => "重提",
-          },
+          { icon: () => h(Sparkles, { size: 12 }), default: () => "重提" },
         ),
-        h(
-          NButton,
-          { size: "tiny", secondary: true, onClick: () => openEdit(row) },
-          { default: () => "编辑" },
-        ),
-        h(
-          NPopconfirm,
-          {
-            onPositiveClick: () => {
-              void handleDelete(row);
-            },
-          },
-          {
-            trigger: () =>
-              h(
-                NButton,
-                {
-                  "size": "tiny",
-                  "quaternary": true,
-                  "type": "error",
-                  "aria-label": "删除",
-                },
-                { icon: () => h(Trash2, { size: 13 }) },
-              ),
-            default: () => "确定删除这条成员印象？",
-          },
-        ),
+        renderEditButton(() => openEdit(row), true),
+        renderDeleteButton("确定删除这条成员印象？", () => handleDelete(row)),
       ]),
   },
 ];
 
 function handleSearch() {
-  const q = filterSearch.value.trim();
-
-  void router.replace({ query: q ? { q } : {} });
+  replaceQuery({ q: filterSearch.value });
   void loadImpressions();
 }
 
@@ -302,9 +263,9 @@ onMounted(() => {
     <div class="filter-bar">
       <NInput
         v-model:value="filterSearch"
-        class="w-220"
+        class="w-lg"
         clearable
-        placeholder="搜 QQ 号 / 姓名 / 昵称 / 印象"
+        placeholder="搜 QQ 号 / 姓名 / 印象"
         size="small"
         @clear="handleSearch"
         @keyup.enter="handleSearch"
@@ -317,7 +278,7 @@ onMounted(() => {
       </NButton>
       <NSelect
         v-model:value="pickRefreshUserId"
-        class="w-220"
+        class="w-lg"
         clearable
         filterable
         :options="userOptions"
@@ -365,7 +326,7 @@ onMounted(() => {
             :disabled="isEdit"
             filterable
             :options="userOptions"
-            placeholder="选择已知成员或直接输入 QQ 号"
+            placeholder="选择成员或输入 QQ 号"
             tag
           />
         </NFormItem>
@@ -373,13 +334,12 @@ onMounted(() => {
           <NInput
             v-model:value="form.impression"
             maxlength="120"
-            placeholder="例如：爱开玩笑测试我，偶尔问正经技术问题"
             :rows="3"
             show-count
             type="textarea"
           />
         </NFormItem>
-        <NFormItem label="锁定（后台自动更新不覆盖人工修改）">
+        <NFormItem label="锁定（后台不覆盖人工修改）">
           <NSwitch v-model:value="form.locked" />
         </NFormItem>
         <NSpace justify="end">

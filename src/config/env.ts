@@ -37,31 +37,21 @@ export interface EnvConfig {
   gateModel: string;
 }
 
-const readEnv = (
-  env: Record<string, string | undefined>,
-  key: string,
-  fallback = "",
-): string => (env[key] ?? fallback).trim();
+type RawEnv = Record<string, string | undefined>;
 
-function readBool(
-  env: Record<string, string | undefined>,
-  key: string,
-  fallback = false,
-): boolean {
+const readEnv = (env: RawEnv, key: string, fallback = ""): string =>
+  (env[key] ?? fallback).trim();
+
+const readUrl = (env: RawEnv, key: string, fallback = ""): string =>
+  readEnv(env, key, fallback).replace(/\/+$/, "");
+
+function readBool(env: RawEnv, key: string, fallback = false): boolean {
   const value = readEnv(env, key).toLowerCase();
 
-  if (!value) {
-    return fallback;
-  }
-
-  return ["1", "on", "true", "yes"].includes(value);
+  return value ? ["1", "on", "true", "yes"].includes(value) : fallback;
 }
 
-function readPort(
-  env: Record<string, string | undefined>,
-  key: string,
-  fallback: number,
-): number {
+function readPort(env: RawEnv, key: string, fallback: number): number {
   const raw = readEnv(env, key);
 
   if (!raw) {
@@ -77,10 +67,7 @@ function readPort(
   return parsed;
 }
 
-function readDigitList(
-  env: Record<string, string | undefined>,
-  key: string,
-): string[] {
+function readDigitList(env: RawEnv, key: string): string[] {
   const raw = readEnv(env, key);
 
   if (!raw) {
@@ -98,14 +85,8 @@ function readDigitList(
   return [...new Set(values)];
 }
 
-export function loadEnvConfig(
-  env: Record<string, string | undefined> = process.env,
-): EnvConfig {
-  const publicUrl = readEnv(
-    env,
-    "BERRY_PUBLIC_URL",
-    "http://127.0.0.1:3220",
-  ).replace(/\/+$/, "");
+export function loadEnvConfig(env: RawEnv = process.env): EnvConfig {
+  const publicUrl = readUrl(env, "BERRY_PUBLIC_URL", "http://127.0.0.1:3220");
 
   if (
     !URL.canParse(publicUrl) ||
@@ -119,35 +100,32 @@ export function loadEnvConfig(
     port: readPort(env, "BERRY_PORT", 3220),
     publicUrl,
     dataDir: resolve(readEnv(env, "BERRY_DATA_DIR", "./data")),
-    gatewayUrl: readEnv(env, "BERRY_GATEWAY_URL").replace(/\/+$/, ""),
+    gatewayUrl: readUrl(env, "BERRY_GATEWAY_URL"),
     gatewayAccount: readEnv(env, "BERRY_GATEWAY_ACCOUNT", "qq"),
     gatewayToken: readEnv(env, "BERRY_GATEWAY_TOKEN"),
-    oidcIssuer: readEnv(env, "BERRY_OIDC_ISSUER").replace(/\/+$/, ""),
+    oidcIssuer: readUrl(env, "BERRY_OIDC_ISSUER"),
     oidcClientId: readEnv(env, "BERRY_OIDC_CLIENT_ID"),
     oidcClientSecret: readEnv(env, "BERRY_OIDC_CLIENT_SECRET"),
     devAuthBypass: readBool(env, "BERRY_DEV_AUTH_BYPASS", false),
     devAuthSubject: readEnv(env, "BERRY_DEV_AUTH_SUBJECT", "dev-admin"),
     devAuthName: readEnv(env, "BERRY_DEV_AUTH_NAME", "Dev Admin"),
-    keycloakAdminUrl: readEnv(env, "BERRY_KEYCLOAK_ADMIN_URL").replace(
-      /\/+$/,
-      "",
-    ),
+    keycloakAdminUrl: readUrl(env, "BERRY_KEYCLOAK_ADMIN_URL"),
     keycloakClientId: readEnv(env, "BERRY_KEYCLOAK_CLIENT_ID"),
     keycloakClientSecret: readEnv(env, "BERRY_KEYCLOAK_CLIENT_SECRET"),
     keycloakQqAttr: readEnv(env, "BERRY_KEYCLOAK_QQ_ATTR", "qq_number"),
-    guildApiUrl: readEnv(env, "BERRY_GUILD_API_URL").replace(/\/+$/, ""),
+    guildApiUrl: readUrl(env, "BERRY_GUILD_API_URL"),
     guildInternalToken: readEnv(env, "BERRY_GUILD_INTERNAL_TOKEN"),
-    guildPublicUrl: readEnv(env, "BERRY_GUILD_PUBLIC_URL").replace(/\/+$/, ""),
-    bunkoApiUrl: readEnv(env, "BERRY_BUNKO_API_URL").replace(/\/+$/, ""),
+    guildPublicUrl: readUrl(env, "BERRY_GUILD_PUBLIC_URL"),
+    bunkoApiUrl: readUrl(env, "BERRY_BUNKO_API_URL"),
     bunkoApiKey: readEnv(env, "BERRY_BUNKO_API_KEY"),
     bunkoNotificationToken: readEnv(env, "BERRY_BUNKO_NOTIFICATION_TOKEN"),
-    bunkoPublicUrl: readEnv(env, "BERRY_BUNKO_PUBLIC_URL").replace(/\/+$/, ""),
+    bunkoPublicUrl: readUrl(env, "BERRY_BUNKO_PUBLIC_URL"),
     bunkoWorkspaceSlug: readEnv(env, "BERRY_BUNKO_WORKSPACE_SLUG", "bitnp"),
-    shortlinkOrigin: readEnv(
+    shortlinkOrigin: readUrl(
       env,
       "BERRY_SHORTLINK_ORIGIN",
       "https://p.bitnp.net",
-    ).replace(/\/+$/, ""),
+    ),
     botQQ: readEnv(env, "BERRY_BOT_QQ"),
     allowedGroups: readDigitList(env, "BERRY_ALLOWED_GROUPS"),
     mainBaseUrl: readEnv(

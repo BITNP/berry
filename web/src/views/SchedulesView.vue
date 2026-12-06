@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Play, Plus, RefreshCw, Trash2 } from "@lucide/vue";
+import { Play, Plus, RefreshCw } from "@lucide/vue";
 import type { DataTableColumns } from "naive-ui";
 import {
   NButton,
@@ -10,7 +10,6 @@ import {
   NInput,
   NInputNumber,
   NModal,
-  NPopconfirm,
   NSelect,
   NSpace,
   NSwitch,
@@ -20,9 +19,19 @@ import {
 import { computed, h, onMounted, ref } from "vue";
 
 import { apiFetch } from "../api/client.ts";
+import { useChatOptions } from "../composables/useChatOptions.ts";
 import { useLiveRefresh } from "../composables/useEventStream.ts";
 import type { ScheduleSpecView } from "../utils/format.ts";
-import { formatScheduleLabel, formatTime } from "../utils/format.ts";
+import {
+  WEEKDAY_OPTIONS,
+  formatScheduleLabel,
+  formatTime,
+} from "../utils/format.ts";
+import {
+  renderDeleteButton,
+  renderEditButton,
+  renderRowActions,
+} from "../utils/table.ts";
 
 interface ScheduleRow {
   id: string;
@@ -35,36 +44,40 @@ interface ScheduleRow {
   enabled: boolean;
   nextRunAt: number | null;
   lastRunAt: number | null;
-  createdAt: number;
-  updatedAt: number;
 }
 
-interface ChatOptionRow {
-  chatKey: string;
-  kind: "group" | "private";
-  chatId: string;
-  title: string;
-}
+const DAY_OF_MONTH_OPTIONS = Array.from({ length: 31 }, (_, i) => ({
+  label: `${i + 1} 日`,
+  value: i + 1,
+}));
+
+const SPEC_KIND_OPTIONS = [
+  { label: "单次执行", value: "once" },
+  { label: "固定间隔", value: "interval" },
+  { label: "每天", value: "daily" },
+  { label: "每周", value: "weekly" },
+  { label: "每月", value: "monthly" },
+  { label: "每年", value: "yearly" },
+];
 
 const message = useMessage();
+const { chats, chatOptions, chatTitle } = useChatOptions();
 
 const loading = ref(false);
 const saving = ref(false);
 const items = ref<ScheduleRow[]>([]);
-const chats = ref<ChatOptionRow[]>([]);
 const runningId = ref<string | null>(null);
-
 const modalOpen = ref(false);
 const editingId = ref<string | null>(null);
 
-const form = ref({
+const defaultForm = () => ({
   title: "",
   kind: "group",
-  chatId: "",
+  chatId: chats.value[0]?.chatId ?? "",
   content: "",
   enabled: true,
-  specKind: "daily",
-  onceAt: "",
+  specKind: "daily" as ScheduleSpecView["kind"],
+  onceAt: new Date(Date.now() + 3_600_000).toISOString().slice(0, 19),
   everyDays: 0,
   everyHours: 0,
   everyMinutes: 30,
@@ -75,41 +88,7 @@ const form = ref({
   month: 1,
   day: 1,
 });
-
-const weekdayOptions = [
-  { label: "周一", value: "mon" },
-  { label: "周二", value: "tue" },
-  { label: "周三", value: "wed" },
-  { label: "周四", value: "thu" },
-  { label: "周五", value: "fri" },
-  { label: "周六", value: "sat" },
-  { label: "周日", value: "sun" },
-];
-
-const dayOfMonthOptions = Array.from({ length: 31 }, (_, i) => ({
-  label: `${i + 1} 日`,
-  value: i + 1,
-}));
-
-const specKindOptions = [
-  { label: "单次执行", value: "once" },
-  { label: "固定间隔", value: "interval" },
-  { label: "每天", value: "daily" },
-  { label: "每周", value: "weekly" },
-  { label: "每月", value: "monthly" },
-  { label: "每年", value: "yearly" },
-];
-
-const chatTitleByKey = computed(
-  () => new Map(chats.value.map((c) => [c.chatKey, c.title || c.chatId])),
-);
-
-const chatSelectOptions = computed(() =>
-  chats.value.map((c) => ({
-    label: `${c.title || c.chatId} (${c.chatKey})`,
-    value: c.chatKey,
-  })),
-);
+const form = ref(defaultForm());
 
 const selectedChatKey = computed({
   get: () =>
@@ -127,9 +106,7 @@ const selectedChatKey = computed({
     const idx = val.indexOf(":");
 
     if (idx > 0) {
-      const k = val.slice(0, idx);
-
-      form.value.kind = k === "private" ? "private" : "group";
+      form.value.kind = val.slice(0, idx) === "private" ? "private" : "group";
       form.value.chatId = val.slice(idx + 1);
     }
   },
@@ -139,13 +116,9 @@ async function loadData() {
   loading.value = true;
 
   try {
-    const [schedRes, chatRes] = await Promise.all([
-      apiFetch<{ items: ScheduleRow[] }>("/api/admin/schedules"),
-      apiFetch<{ items: ChatOptionRow[] }>("/api/admin/chats"),
-    ]);
-
-    items.value = schedRes.items;
-    chats.value = chatRes.items;
+    items.value = (
+      await apiFetch<{ items: ScheduleRow[] }>("/api/admin/schedules")
+    ).items;
   } catch (err) {
     message.error(err instanceof Error ? err.message : "加载定时任务失败");
   } finally {
@@ -161,24 +134,7 @@ useLiveRefresh({
 
 function openCreate() {
   editingId.value = null;
-  form.value = {
-    title: "",
-    kind: "group",
-    chatId: chats.value[0]?.chatId ?? "",
-    content: "",
-    enabled: true,
-    specKind: "daily",
-    onceAt: new Date(Date.now() + 3_600_000).toISOString().slice(0, 19),
-    everyDays: 0,
-    everyHours: 0,
-    everyMinutes: 30,
-    everySeconds: 0,
-    time: "09:30",
-    weekdays: ["mon"],
-    daysOfMonth: [1],
-    month: 1,
-    day: 1,
-  };
+  form.value = defaultForm();
   modalOpen.value = true;
 }
 
@@ -208,95 +164,67 @@ function openEdit(row: ScheduleRow) {
 }
 
 function buildScheduleSpec(): ScheduleSpecView | null {
-  switch (form.value.specKind) {
-    case "once": {
-      if (!form.value.onceAt.trim()) {
-        message.warning("请填写单次触发时间");
+  const f = form.value;
+  const time = f.time.trim() || "09:00";
 
-        return null;
-      }
+  if (f.specKind === "once") {
+    if (!f.onceAt.trim()) {
+      message.warning("请填写单次触发时间");
 
-      return { kind: "once", at: form.value.onceAt.trim() };
-    }
-
-    case "interval": {
-      const spec: ScheduleSpecView = { kind: "interval" };
-
-      if (form.value.everyDays > 0) {
-        spec.everyDays = form.value.everyDays;
-      }
-
-      if (form.value.everyHours > 0) {
-        spec.everyHours = form.value.everyHours;
-      }
-
-      if (form.value.everyMinutes > 0) {
-        spec.everyMinutes = form.value.everyMinutes;
-      }
-
-      if (form.value.everySeconds > 0) {
-        spec.everySeconds = form.value.everySeconds;
-      }
-
-      if (
-        !spec.everyDays &&
-        !spec.everyHours &&
-        !spec.everyMinutes &&
-        !spec.everySeconds
-      ) {
-        message.warning("固定间隔至少设置一个大于 0 的时间单位");
-
-        return null;
-      }
-
-      return spec;
-    }
-
-    case "daily": {
-      return { kind: "daily", time: form.value.time.trim() || "09:00" };
-    }
-
-    case "weekly": {
-      if (form.value.weekdays.length === 0) {
-        message.warning("每周任务请至少选择一个星期");
-
-        return null;
-      }
-
-      return {
-        kind: "weekly",
-        weekdays: form.value.weekdays,
-        time: form.value.time.trim() || "09:00",
-      };
-    }
-
-    case "monthly": {
-      if (form.value.daysOfMonth.length === 0) {
-        message.warning("每月任务请至少选择一天");
-
-        return null;
-      }
-
-      return {
-        kind: "monthly",
-        daysOfMonth: form.value.daysOfMonth,
-        time: form.value.time.trim() || "09:00",
-      };
-    }
-
-    case "yearly": {
-      return {
-        kind: "yearly",
-        month: form.value.month,
-        day: form.value.day,
-        time: form.value.time.trim() || "09:00",
-      };
-    }
-
-    default: {
       return null;
     }
+
+    return { kind: "once", at: f.onceAt.trim() };
   }
+
+  if (f.specKind === "interval") {
+    const spec: ScheduleSpecView = {
+      kind: "interval",
+      ...(f.everyDays > 0 ? { everyDays: f.everyDays } : {}),
+      ...(f.everyHours > 0 ? { everyHours: f.everyHours } : {}),
+      ...(f.everyMinutes > 0 ? { everyMinutes: f.everyMinutes } : {}),
+      ...(f.everySeconds > 0 ? { everySeconds: f.everySeconds } : {}),
+    };
+
+    if (
+      !spec.everyDays &&
+      !spec.everyHours &&
+      !spec.everyMinutes &&
+      !spec.everySeconds
+    ) {
+      message.warning("固定间隔至少设置一个大于 0 的时间单位");
+
+      return null;
+    }
+
+    return spec;
+  }
+
+  if (f.specKind === "daily") {
+    return { kind: "daily", time };
+  }
+
+  if (f.specKind === "weekly") {
+    if (f.weekdays.length === 0) {
+      message.warning("每周任务请至少选择一个星期");
+
+      return null;
+    }
+
+    return { kind: "weekly", weekdays: f.weekdays, time };
+  }
+
+  if (f.specKind === "monthly") {
+    if (f.daysOfMonth.length === 0) {
+      message.warning("每月任务请至少选择一天");
+
+      return null;
+    }
+
+    return { kind: "monthly", daysOfMonth: f.daysOfMonth, time };
+  }
+
+  return { kind: "yearly", month: f.month, day: f.day, time };
 }
 
 async function handleSave() {
@@ -306,9 +234,9 @@ async function handleSave() {
     return;
   }
 
-  const spec = buildScheduleSpec();
+  const schedule = buildScheduleSpec();
 
-  if (!spec) {
+  if (!schedule) {
     return;
   }
 
@@ -321,24 +249,18 @@ async function handleSave() {
       chatId: form.value.chatId.trim(),
       content: form.value.content.trim(),
       enabled: form.value.enabled,
-      schedule: spec,
+      schedule,
     };
 
-    if (editingId.value) {
-      await apiFetch(
-        `/api/admin/schedules/${encodeURIComponent(editingId.value)}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify(payload),
-        },
-      );
-    } else {
-      await apiFetch("/api/admin/schedules", {
-        method: "POST",
+    await apiFetch(
+      editingId.value
+        ? `/api/admin/schedules/${encodeURIComponent(editingId.value)}`
+        : "/api/admin/schedules",
+      {
+        method: editingId.value ? "PATCH" : "POST",
         body: JSON.stringify(payload),
-      });
-    }
-
+      },
+    );
     modalOpen.value = false;
     message.success("定时任务已保存");
     await loadData();
@@ -349,17 +271,15 @@ async function handleSave() {
   }
 }
 
-async function toggleEnabled(row: ScheduleRow, val: boolean) {
+async function toggleEnabled(row: ScheduleRow, enabled: boolean) {
   try {
-    const updated = await apiFetch<ScheduleRow>(
-      `/api/admin/schedules/${encodeURIComponent(row.id)}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({ enabled: val }),
-      },
+    Object.assign(
+      row,
+      await apiFetch<ScheduleRow>(
+        `/api/admin/schedules/${encodeURIComponent(row.id)}`,
+        { method: "PATCH", body: JSON.stringify({ enabled }) },
+      ),
     );
-
-    Object.assign(row, updated);
   } catch (err) {
     message.error(err instanceof Error ? err.message : "更新状态失败");
   }
@@ -404,11 +324,11 @@ const columns: DataTableColumns<ScheduleRow> = [
         return h(NTag, { size: "small" }, { default: () => "全局" });
       }
 
-      const title = chatTitleByKey.value.get(row.chatKey);
+      const title = chatTitle(row.chatKey);
 
-      return title
-        ? h("span", { title: row.chatKey }, title)
-        : h("span", { class: "mono" }, row.chatKey);
+      return title === row.chatKey
+        ? h("span", { class: "mono" }, row.chatKey)
+        : h("span", { title: row.chatKey }, title);
     },
   },
   {
@@ -425,8 +345,8 @@ const columns: DataTableColumns<ScheduleRow> = [
       h(NSwitch, {
         size: "small",
         value: row.enabled,
-        onUpdateValue: (val: boolean) => {
-          void toggleEnabled(row, val);
+        onUpdateValue: (v: boolean) => {
+          void toggleEnabled(row, v);
         },
       }),
   },
@@ -447,7 +367,7 @@ const columns: DataTableColumns<ScheduleRow> = [
     key: "actions",
     width: 184,
     render: (row) =>
-      h("div", { class: "table-actions" }, [
+      renderRowActions([
         h(
           NButton,
           {
@@ -458,39 +378,10 @@ const columns: DataTableColumns<ScheduleRow> = [
               void handleRunNow(row);
             },
           },
-          {
-            icon: () => h(Play, { size: 12 }),
-            default: () => "执行",
-          },
+          { icon: () => h(Play, { size: 12 }), default: () => "执行" },
         ),
-        h(
-          NButton,
-          { size: "tiny", quaternary: true, onClick: () => openEdit(row) },
-          { default: () => "编辑" },
-        ),
-        h(
-          NPopconfirm,
-          {
-            onPositiveClick: () => {
-              void handleDelete(row);
-            },
-          },
-          {
-            trigger: () =>
-              h(
-                NButton,
-                {
-                  "size": "tiny",
-                  "quaternary": true,
-                  "type": "error",
-                  "aria-label": "删除",
-                  "title": "删除",
-                },
-                { icon: () => h(Trash2, { size: 13 }) },
-              ),
-            default: () => "确定删除该定时任务？",
-          },
-        ),
+        renderEditButton(() => openEdit(row)),
+        renderDeleteButton("确定删除该定时任务？", () => handleDelete(row)),
       ]),
   },
 ];
@@ -545,13 +436,13 @@ onMounted(() => {
           />
         </NFormItem>
 
-        <NFormItem label="快速绑定已登记会话">
+        <NFormItem label="绑定已登记会话">
           <NSelect
             v-model:value="selectedChatKey"
             clearable
             filterable
-            :options="chatSelectOptions"
-            placeholder="可选，也可在下方手动填写类型和号码"
+            :options="chatOptions"
+            placeholder="可选，也可在下方手动填写"
           />
         </NFormItem>
 
@@ -575,7 +466,7 @@ onMounted(() => {
         </div>
 
         <NFormItem label="周期类型">
-          <NSelect v-model:value="form.specKind" :options="specKindOptions" />
+          <NSelect v-model:value="form.specKind" :options="SPEC_KIND_OPTIONS" />
         </NFormItem>
 
         <NFormItem v-if="form.specKind === 'once'" label="触发时间">
@@ -588,49 +479,29 @@ onMounted(() => {
         <NFormItem v-if="form.specKind === 'interval'" label="间隔周期">
           <div class="interval-grid">
             <NInputNumber
-              v-model:value="form.everyDays"
+              v-for="[key, unit] in [
+                ['everyDays', '天'],
+                ['everyHours', '小时'],
+                ['everyMinutes', '分钟'],
+                ['everySeconds', '秒'],
+              ] as const"
+              v-model:value="form[key]"
+              :key
               :min="0"
               :show-button="false"
             >
               <template #suffix>
-                <span class="interval-unit">天</span>
-              </template>
-            </NInputNumber>
-            <NInputNumber
-              v-model:value="form.everyHours"
-              :min="0"
-              :show-button="false"
-            >
-              <template #suffix>
-                <span class="interval-unit">小时</span>
-              </template>
-            </NInputNumber>
-            <NInputNumber
-              v-model:value="form.everyMinutes"
-              :min="0"
-              :show-button="false"
-            >
-              <template #suffix>
-                <span class="interval-unit">分钟</span>
-              </template>
-            </NInputNumber>
-            <NInputNumber
-              v-model:value="form.everySeconds"
-              :min="0"
-              :show-button="false"
-            >
-              <template #suffix>
-                <span class="interval-unit">秒</span>
+                <span class="sub-note muted">{{ unit }}</span>
               </template>
             </NInputNumber>
           </div>
         </NFormItem>
 
-        <NFormItem v-if="form.specKind === 'weekly'" label="每周几触发">
+        <NFormItem v-if="form.specKind === 'weekly'" label="每周触发日">
           <NSelect
             v-model:value="form.weekdays"
             multiple
-            :options="weekdayOptions"
+            :options="WEEKDAY_OPTIONS"
           />
         </NFormItem>
 
@@ -638,34 +509,28 @@ onMounted(() => {
           <NSelect
             v-model:value="form.daysOfMonth"
             multiple
-            :options="dayOfMonthOptions"
+            :options="DAY_OF_MONTH_OPTIONS"
           />
         </NFormItem>
 
-        <div v-if="form.specKind === 'yearly'" class="schedule-yearly-grid">
+        <div v-if="form.specKind === 'yearly'" class="form-grid-3">
           <NFormItem label="月份">
             <NInputNumber
               v-model:value="form.month"
+              class="w-full"
               :max="12"
               :min="1"
               :show-button="false"
-            >
-              <template #suffix>
-                <span class="interval-unit">月</span>
-              </template>
-            </NInputNumber>
+            />
           </NFormItem>
           <NFormItem label="日期">
             <NInputNumber
               v-model:value="form.day"
+              class="w-full"
               :max="31"
               :min="1"
               :show-button="false"
-            >
-              <template #suffix>
-                <span class="interval-unit">日</span>
-              </template>
-            </NInputNumber>
+            />
           </NFormItem>
           <NFormItem label="触发时刻">
             <NInput v-model:value="form.time" placeholder="09:30" />
@@ -676,17 +541,13 @@ onMounted(() => {
           v-if="['daily', 'weekly', 'monthly'].includes(form.specKind)"
           label="触发时刻（HH:mm）"
         >
-          <NInput
-            v-model:value="form.time"
-            class="schedule-time-input"
-            placeholder="09:30"
-          />
+          <NInput v-model:value="form.time" class="w-md" placeholder="09:30" />
         </NFormItem>
 
         <NFormItem label="触发指令">
           <NInput
             v-model:value="form.content"
-            placeholder="例如：提醒大家今晚 19:30 巡检服务器负载并汇报异常"
+            placeholder="例如：提醒大家今晚 19:30 巡检服务器负载"
             :rows="3"
             type="textarea"
           />
@@ -708,7 +569,6 @@ onMounted(() => {
   display: grid;
   grid-template-columns: 120px minmax(0, 1fr) auto;
   gap: 12px;
-  align-items: start;
 }
 
 .interval-grid {
@@ -718,36 +578,14 @@ onMounted(() => {
   width: 100%;
 }
 
-.interval-unit {
-  font-size: 12px;
-  color: var(--berry-muted);
-  user-select: none;
-}
-
-.schedule-yearly-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.schedule-time-input {
-  width: 160px;
-  max-width: 100%;
-}
-
 @media (max-width: 520px) {
   .schedule-target-grid {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: 1fr;
     gap: 0;
   }
 
   .interval-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .schedule-yearly-grid {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0;
   }
 }
 </style>

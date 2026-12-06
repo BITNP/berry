@@ -26,40 +26,30 @@ interface TapeHandoffView {
   confirmedFacts: string[];
   openTasks: string[];
   pendingFollowups: string[];
-  sourceEntryIds: number[];
 }
 
 interface TapeEntryView {
   id: number;
   tapeId: string;
   kind: "message" | "anchor";
-  turnId: string;
   chatKey: string;
   role: string;
   sidecarId: string | null;
   createdAt: number;
   message?: {
-    role: string;
     content: string | null;
-    tool_call_id?: string;
-    tool_calls?: {
-      id: string;
-      function: { name: string; arguments: string };
-    }[];
+    tool_calls?: { function: { name: string; arguments: string } }[];
   };
   anchor?: {
     reason: "compact" | "reset";
     sessionId: string;
     afterMessageId?: number;
-    cutoffEntryId: number;
     handoff?: TapeHandoffView;
   };
 }
 
 interface ConversationView {
-  chatKey: string;
   sessionId: string;
-  summary: string;
   handoff: TapeHandoffView | null;
   anchorEntryId: number | null;
   afterMessageId: number;
@@ -73,20 +63,15 @@ interface ContextTurnItem {
   kind: "message" | "anchor";
   role: string;
   chatKey: string;
-  toolCallId?: string;
   toolNames: string[];
   sidecarId: string | null;
   anchorReason?: "compact" | "reset";
-  createdAt?: number;
   body: string;
   preview: string;
   isLong: boolean;
 }
 
-const props = defineProps<{
-  paused?: boolean;
-}>();
-
+const props = defineProps<{ paused?: boolean }>();
 const contextMode = defineModel<"active" | "full">("mode", {
   default: "active",
 });
@@ -95,10 +80,10 @@ const message = useMessage();
 const TURN_PREVIEW_LIMIT = 900;
 
 const loading = ref(false);
-const conversation = ref<ConversationView | null>(null);
-const fullTapeEntries = ref<TapeEntryView[]>([]);
 const loadingTape = ref(false);
 const resettingContext = ref(false);
+const conversation = ref<ConversationView | null>(null);
+const fullTapeEntries = ref<TapeEntryView[]>([]);
 const expandedTurns = ref<Record<string, boolean>>({});
 
 const sidecarModalOpen = ref(false);
@@ -106,97 +91,58 @@ const sidecarIdActive = ref<string | null>(null);
 const sidecarEntries = ref<TapeEntryView[]>([]);
 const loadingSidecar = ref(false);
 
-function roleTagType(role: string): "info" | "primary" | "warning" | "default" {
-  if (role === "user") {
-    return "info";
-  }
-
-  if (role === "assistant") {
-    return "primary";
-  }
-
-  if (role === "tool") {
-    return "warning";
-  }
-
-  return "default";
-}
+const ROLE_TAG: Record<string, "info" | "primary" | "warning" | "default"> = {
+  user: "info",
+  assistant: "primary",
+  tool: "warning",
+};
 
 function formatTapeEntry(entry: TapeEntryView): ContextTurnItem {
-  if (entry.kind === "anchor" && entry.anchor) {
-    const body = entry.anchor.handoff
-      ? JSON.stringify(entry.anchor.handoff, null, 2)
-      : `重置检查点（session: ${entry.anchor.sessionId}${entry.anchor.afterMessageId ? `, afterMessageId: ${entry.anchor.afterMessageId}` : ""}）`;
-    const isLong = body.length > TURN_PREVIEW_LIMIT;
-
-    return {
-      key: `tape-${entry.tapeId}-${entry.id}`,
-      index: entry.id,
-      kind: "anchor",
-      role: "anchor",
-      chatKey: entry.chatKey,
-      toolNames: [],
-      sidecarId: null,
-      anchorReason: entry.anchor.reason,
-      createdAt: entry.createdAt,
-      body,
-      preview: isLong ? `${body.slice(0, TURN_PREVIEW_LIMIT)}\n…` : body,
-      isLong,
-    };
-  }
-
-  const turn = entry.message;
-  const body = turn?.content
-    ? prettyMaybeJson(turn.content)
-    : turn?.tool_calls?.length
-      ? JSON.stringify(
-          turn.tool_calls.map((c) => ({
-            tool: c.function.name,
-            args: prettyMaybeJson(c.function.arguments),
-          })),
-          null,
-          2,
-        )
-      : "(empty)";
+  const isAnchor = entry.kind === "anchor" && Boolean(entry.anchor);
+  const body = isAnchor
+    ? entry.anchor!.handoff
+      ? JSON.stringify(entry.anchor!.handoff, null, 2)
+      : `重置检查点（session: ${entry.anchor!.sessionId}${entry.anchor!.afterMessageId ? `, afterMessageId: ${entry.anchor!.afterMessageId}` : ""}）`
+    : entry.message?.content
+      ? prettyMaybeJson(entry.message.content)
+      : entry.message?.tool_calls?.length
+        ? JSON.stringify(
+            entry.message.tool_calls.map((c) => ({
+              tool: c.function.name,
+              args: prettyMaybeJson(c.function.arguments),
+            })),
+            null,
+            2,
+          )
+        : "(empty)";
   const isLong = body.length > TURN_PREVIEW_LIMIT;
 
   return {
     key: `tape-${entry.tapeId}-${entry.id}`,
     index: entry.id,
-    kind: "message",
-    role: entry.role,
+    kind: entry.kind,
+    role: isAnchor ? "anchor" : entry.role,
     chatKey: entry.chatKey,
-    toolCallId: turn?.tool_call_id,
-    toolNames: (turn?.tool_calls ?? []).map((c) => c.function.name),
-    sidecarId: entry.sidecarId,
-    createdAt: entry.createdAt,
+    toolNames: (entry.message?.tool_calls ?? []).map((c) => c.function.name),
+    sidecarId: isAnchor ? null : entry.sidecarId,
+    anchorReason: entry.anchor?.reason,
     body,
     preview: isLong ? `${body.slice(0, TURN_PREVIEW_LIMIT)}\n…` : body,
     isLong,
   };
 }
 
-const contextItems = computed<ContextTurnItem[]>(() => {
-  const useFull =
+const contextItems = computed(() => {
+  const source =
     contextMode.value === "full" &&
-    (fullTapeEntries.value.length > 0 || !loadingTape.value);
-  const source = useFull
-    ? fullTapeEntries.value
-    : (conversation.value?.entries ?? []);
+    (fullTapeEntries.value.length > 0 || !loadingTape.value)
+      ? fullTapeEntries.value
+      : (conversation.value?.entries ?? []);
 
   return source.map(formatTapeEntry);
 });
 
-const sidecarItems = computed<ContextTurnItem[]>(() =>
-  sidecarEntries.value.map(formatTapeEntry),
-);
-
-function toggleTurnExpand(key: string) {
-  expandedTurns.value = {
-    ...expandedTurns.value,
-    [key]: !expandedTurns.value[key],
-  };
-}
+const sidecarItems = computed(() => sidecarEntries.value.map(formatTapeEntry));
 
 async function loadFullTape() {
   loadingTape.value = true;
@@ -231,13 +177,8 @@ async function refresh() {
   }
 }
 
-function handleContextModeChange(mode: "active" | "full") {
-  contextMode.value = mode;
-}
-
 watch(contextMode, (mode) => {
   if (mode === "full") {
-    loadingTape.value = true;
     void loadFullTape();
   }
 });
@@ -285,29 +226,28 @@ useLiveRefresh({
 onMounted(() => {
   void refresh();
 });
-
 defineExpose({ refresh, loading });
 </script>
 
 <template>
   <NCard size="small">
     <NSpace v-if="conversation" :size="12" vertical>
-      <div class="context-header">
-        <div class="context-header-info">
-          <div class="context-header-title">
+      <div class="ctx-head">
+        <div>
+          <div class="ctx-title">
             <span>全局对话上下文</span>
             <NText class="mono sub-note" depth="3">
               session {{ conversation.sessionId }} · afterMessageId
-              {{ conversation.afterMessageId }} · 更新于
+              {{ conversation.afterMessageId }} ·
               {{ formatTime(conversation.updatedAt) }}
             </NText>
           </div>
           <NText class="sub-note" depth="3">
-            管理员在 QQ 发送
+            QQ 内管理员发送
             <span class="mono">#NEW#</span>
-            或
+            /
             <span class="mono">/new</span>
-            （群聊需 @ 树莓娘）同样可强制开启新上下文
+            也可开启新上下文
           </NText>
         </div>
         <NPopconfirm
@@ -327,59 +267,50 @@ defineExpose({ refresh, loading });
               开启新对话
             </NButton>
           </template>
-          确认强制开启新的全局上下文？（后台将追加重置检查点，历史对话保留在完整
-          Tape 中，长期记忆、黑话及表情包不受影响）
+          确认开启新的全局上下文？（历史对话保留在完整
+          Tape，记忆/黑话/表情包不受影响）
         </NPopconfirm>
       </div>
 
       <div v-if="conversation.handoff" class="handoff-box">
-        <div class="handoff-title">
+        <strong>
           结构化交接摘要（Anchor #{{ conversation.anchorEntryId ?? "-" }}）
-        </div>
+        </strong>
         <div class="pre-wrap">{{ conversation.handoff.summary }}</div>
         <div
-          v-if="conversation.handoff.confirmedFacts.length > 0"
+          v-for="[label, list] in [
+            ['已确认事实', conversation.handoff.confirmedFacts],
+            ['未完成任务', conversation.handoff.openTasks],
+            ['待跟进事项', conversation.handoff.pendingFollowups],
+          ] as const"
+          v-show="list.length > 0"
+          :key="label"
           class="sub-note"
         >
-          <strong>已确认事实：</strong>
-          {{ conversation.handoff.confirmedFacts.join("；") }}
-        </div>
-        <div v-if="conversation.handoff.openTasks.length > 0" class="sub-note">
-          <strong>未完成任务：</strong>
-          {{ conversation.handoff.openTasks.join("；") }}
-        </div>
-        <div
-          v-if="conversation.handoff.pendingFollowups.length > 0"
-          class="sub-note"
-        >
-          <strong>待跟进事项：</strong>
-          {{ conversation.handoff.pendingFollowups.join("；") }}
+          <strong>{{ label }}：</strong>
+          {{ list.join("；") }}
         </div>
       </div>
 
-      <div class="context-scroll-panel">
-        <div class="context-scroll-head">
-          <div class="context-scroll-title">
-            <span>
+      <div class="ctx-panel">
+        <div class="ctx-panel-head">
+          <NSpace align="center" :size="8">
+            <strong>
               {{ contextMode === "full" ? "完整 Tape 时间线" : "活跃对话轮次" }}
-            </span>
+            </strong>
             <NText class="tabular sub-note" depth="3">
               {{ contextItems.length }} 条
             </NText>
             <NSpin v-if="loadingTape" :size="12" />
-          </div>
-          <NRadioGroup
-            size="small"
-            :value="contextMode"
-            @update:value="handleContextModeChange"
-          >
-            <NRadioButton value="active">当前活跃视图</NRadioButton>
+          </NSpace>
+          <NRadioGroup v-model:value="contextMode" size="small">
+            <NRadioButton value="active">当前活跃</NRadioButton>
             <NRadioButton value="full">完整 Tape</NRadioButton>
           </NRadioGroup>
         </div>
 
         <ChronoVirtualList
-          class="context-vlist"
+          class="ctx-vlist"
           :empty-text="
             loadingTape ? '正在加载完整 Tape...' : '全局上下文当前暂无短期轮次'
           "
@@ -388,7 +319,7 @@ defineExpose({ refresh, loading });
           key-field="key"
         >
           <template #default="{ item }">
-            <div class="context-vlist-item">
+            <div class="ctx-item">
               <div
                 class="turn-box"
                 :class="
@@ -402,27 +333,27 @@ defineExpose({ refresh, loading });
                 <div class="turn-head">
                   <span class="mono turn-time">#{{ item.index }}</span>
                   <NTag
-                    v-if="item.kind === 'anchor'"
                     size="tiny"
                     :type="
-                      item.anchorReason === 'reset' ? 'warning' : 'success'
+                      item.kind === 'anchor'
+                        ? item.anchorReason === 'reset'
+                          ? 'warning'
+                          : 'success'
+                        : (ROLE_TAG[item.role] ?? 'default')
                     "
                   >
                     {{
-                      item.anchorReason === "reset"
-                        ? "anchor: reset"
-                        : "anchor: compact"
+                      item.kind === "anchor"
+                        ? `anchor: ${item.anchorReason}`
+                        : item.role
                     }}
                   </NTag>
-                  <NTag v-else size="tiny" :type="roleTagType(item.role)">
-                    {{ item.role }}
-                  </NTag>
-                  <NTag v-if="item.chatKey" size="tiny" type="default">
+                  <NTag v-if="item.chatKey" size="tiny">
                     {{ item.chatKey }}
                   </NTag>
                   <NTag
-                    v-for="(toolName, tIdx) in item.toolNames"
-                    :key="`${toolName}-${tIdx}`"
+                    v-for="(toolName, idx) in item.toolNames"
+                    :key="`${toolName}-${idx}`"
                     size="tiny"
                     type="info"
                   >
@@ -442,12 +373,12 @@ defineExpose({ refresh, loading });
                     class="ml-auto"
                     quaternary
                     size="tiny"
-                    @click="toggleTurnExpand(item.key)"
+                    @click="expandedTurns[item.key] = !expandedTurns[item.key]"
                   >
                     {{
                       expandedTurns[item.key]
                         ? "收起"
-                        : `展开全文 (${item.body.length.toLocaleString()} 字)`
+                        : `展开 (${item.body.length.toLocaleString()} 字)`
                     }}
                   </NButton>
                 </div>
@@ -474,12 +405,12 @@ defineExpose({ refresh, loading });
         <div v-for="item in sidecarItems" :key="item.key" class="turn-box">
           <div class="turn-head">
             <span class="mono turn-time">#{{ item.index }}</span>
-            <NTag size="tiny" :type="roleTagType(item.role)">
+            <NTag size="tiny" :type="ROLE_TAG[item.role] ?? 'default'">
               {{ item.role }}
             </NTag>
             <NTag
-              v-for="(toolName, tIdx) in item.toolNames"
-              :key="`${toolName}-${tIdx}`"
+              v-for="(toolName, idx) in item.toolNames"
+              :key="`${toolName}-${idx}`"
               size="tiny"
               type="info"
             >
@@ -494,6 +425,25 @@ defineExpose({ refresh, loading });
 </template>
 
 <style scoped>
+.ctx-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--berry-border);
+}
+
+.ctx-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
 .handoff-box {
   display: flex;
   flex-direction: column;
@@ -504,45 +454,13 @@ defineExpose({ refresh, loading });
   background: var(--berry-inset);
 }
 
-.handoff-title {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.context-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--berry-border);
-}
-
-.context-header-info {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.context-header-title {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 10px;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.context-scroll-panel {
+.ctx-panel {
   border: 1px solid var(--berry-border);
   border-radius: 6px;
-  background: var(--berry-surface);
   overflow: hidden;
 }
 
-.context-scroll-head {
+.ctx-panel-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -552,71 +470,18 @@ defineExpose({ refresh, loading });
   background: var(--berry-inset);
 }
 
-.context-scroll-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.context-vlist {
+.ctx-vlist {
   height: 520px;
 }
 
-.context-vlist-item {
+.ctx-item {
   padding: 6px 10px;
-}
-
-.turn-box {
-  padding: 8px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--berry-border);
-  background: var(--berry-inset);
-}
-
-.turn-box-anchor-compact {
-  border-color: rgba(22, 163, 74, 0.35);
-}
-
-.turn-box-anchor-reset {
-  border-color: rgba(245, 158, 11, 0.45);
-}
-
-.turn-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.turn-time {
-  font-size: 11px;
-  color: var(--berry-muted);
-}
-
-.space-between {
-  justify-content: space-between;
-}
-
-.ml-auto {
-  margin-left: auto;
-}
-
-.mt-xs {
-  margin-top: 6px;
-}
-
-.pre-wrap {
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 .loading-box {
   display: flex;
-  align-items: center;
   justify-content: center;
-  padding: 32px 16px;
+  padding: 32px;
 }
 
 .sidecar-scroll {

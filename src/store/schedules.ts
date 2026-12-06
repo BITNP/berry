@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
 
 import { Cron } from "croner";
-import type { Selectable } from "kysely";
 
 import type { ChatKind, ScheduleRecord, ScheduleSpec } from "../types.ts";
 import { makeChatKey } from "../utils/chat-key.ts";
 import type { EventBus } from "../utils/logger.ts";
-import type { BerryDatabase } from "./database.ts";
-import type { BerryTables } from "./schema.ts";
+import type { BerryDatabase, SqlRow } from "./db.ts";
+import { mapRow } from "./db.ts";
 
 const WEEKDAY_MAP: Record<string, number> = {
   mon: 1,
@@ -27,14 +26,14 @@ const WEEKDAY_MAP: Record<string, number> = {
 };
 
 function parseClock(time: string): { hour: number; minute: number } {
-  const match = /^(\d{1,2}):(\d{2})$/.exec(time.trim());
+  const m = /^(\d{1,2}):(\d{2})$/.exec(time.trim());
 
-  if (!match) {
+  if (!m) {
     throw new Error(`Invalid HH:MM time: ${time}`);
   }
 
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
 
   if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
     throw new Error(`Invalid clock value: ${time}`);
@@ -75,18 +74,18 @@ export function computeNextRunAt(
     }
 
     case "interval": {
-      const intervalMs =
+      const ms =
         ((spec.everySeconds ?? 0) +
           (spec.everyMinutes ?? 0) * 60 +
           (spec.everyHours ?? 0) * 3600 +
           (spec.everyDays ?? 0) * 86_400) *
         1000;
 
-      if (intervalMs <= 0) {
+      if (ms <= 0) {
         throw new Error("Interval schedule requires a positive duration");
       }
 
-      return afterMs + intervalMs;
+      return afterMs + ms;
     }
 
     case "daily": {
@@ -127,7 +126,7 @@ export function computeNextRunAt(
       const days = [
         ...new Set(
           spec.daysOfMonth.filter(
-            (day) => Number.isInteger(day) && day >= 1 && day <= 31,
+            (d) => Number.isInteger(d) && d >= 1 && d <= 31,
           ),
         ),
       ];
@@ -165,48 +164,29 @@ export function computeNextRunAt(
   }
 }
 
-const decodeSchedule = (
-  row: Selectable<BerryTables["schedules"]>,
-): ScheduleRecord => ({
-  id: row.id,
-  title: row.title,
-  chatKey: row.chat_key,
-  kind: row.kind as ChatKind | "",
-  chatId: row.chat_id,
-  content: row.content,
-  schedule: JSON.parse(row.schedule_json) as ScheduleSpec,
-  enabled: Boolean(row.enabled),
-  nextRunAt: row.next_run_at,
-  lastRunAt: row.last_run_at,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
-});
+const decodeSchedule = (row: SqlRow): ScheduleRecord =>
+  mapRow<ScheduleRecord>(row, {
+    bool: ["enabled"],
+    json: { schedule_json: "schedule" },
+  });
 
 export class SchedulesStore {
-  #database: BerryDatabase;
+  #db: BerryDatabase;
   #events: EventBus;
 
   constructor(database: BerryDatabase, events: EventBus) {
-    this.#database = database;
+    this.#db = database;
     this.#events = events;
   }
 
   public async list(): Promise<ScheduleRecord[]> {
-    const rows = await this.#database.db
-      .selectFrom("schedules")
-      .selectAll()
-      .orderBy("created_at", "desc")
-      .execute();
-
-    return rows.map(decodeSchedule);
+    return this.#db
+      .all("SELECT * FROM schedules ORDER BY created_at DESC")
+      .map(decodeSchedule);
   }
 
   public async get(id: string): Promise<ScheduleRecord | null> {
-    const row = await this.#database.db
-      .selectFrom("schedules")
-      .selectAll()
-      .where("id", "=", id)
-      .executeTakeFirst();
+    const row = this.#db.get("SELECT * FROM schedules WHERE id = ?", id);
 
     return row ? decodeSchedule(row) : null;
   }
@@ -226,38 +206,25 @@ export class SchedulesStore {
     const enabled = input.enabled ?? true;
     const kind = input.kind ?? "";
     const chatId = input.chatId ?? "";
-    const chatKey = kind && chatId ? makeChatKey(kind, chatId) : "";
-    const nextRunAt = enabled
-      ? computeNextRunAt(input.schedule, now, timeZone)
-      : null;
-
-    const row = await this.#database.writeTx((trx) =>
-      trx
-        .insertInto("schedules")
-        .values({
-          id: randomUUID().slice(0, 8),
-          title: input.title,
-          chat_key: chatKey,
-          kind,
-          chat_id: chatId,
-          content: input.content,
-          schedule_json: JSON.stringify(input.schedule),
-          enabled: Number(enabled),
-          next_run_at: nextRunAt,
-          last_run_at: null,
-          created_at: now,
-          updated_at: now,
-        })
-        .returningAll()
-        .executeTakeFirstOrThrow(),
+    const record = decodeSchedule(
+      this.#db.get(
+        `INSERT INTO schedules (id, title, chat_key, kind, chat_id, content, schedule_json, enabled, next_run_at, last_run_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?) RETURNING *`,
+        randomUUID().slice(0, 8),
+        input.title,
+        kind && chatId ? makeChatKey(kind, chatId) : "",
+        kind,
+        chatId,
+        input.content,
+        JSON.stringify(input.schedule),
+        Number(enabled),
+        enabled ? computeNextRunAt(input.schedule, now, timeZone) : null,
+        now,
+        now,
+      )!,
     );
 
-    const record = decodeSchedule(row);
-
-    this.#events.emit({
-      type: "schedule_update",
-      data: { id: record.id },
-    });
+    this.#events.emit({ type: "schedule_update", data: { id: record.id } });
 
     return record;
   }
@@ -274,84 +241,62 @@ export class SchedulesStore {
     },
     timeZone: string,
   ): Promise<ScheduleRecord | null> {
-    const existing = await this.get(id);
+    const existingRow = this.#db.get(
+      "SELECT * FROM schedules WHERE id = ?",
+      id,
+    );
 
-    if (!existing) {
+    if (!existingRow) {
       return null;
     }
 
+    const existing = decodeSchedule(existingRow);
     const now = Date.now();
     const nextSchedule = patch.schedule ?? existing.schedule;
     const nextEnabled = patch.enabled ?? existing.enabled;
     const nextKind = patch.kind ?? existing.kind;
     const nextChatId = patch.chatId ?? existing.chatId;
-    const nextChatKey =
-      nextKind && nextChatId ? makeChatKey(nextKind, nextChatId) : "";
-    const nextRunAt = nextEnabled
-      ? computeNextRunAt(nextSchedule, now, timeZone)
-      : null;
-
-    const row = await this.#database.writeTx((trx) =>
-      trx
-        .updateTable("schedules")
-        .set({
-          title: patch.title ?? existing.title,
-          content: patch.content ?? existing.content,
-          schedule_json: JSON.stringify(nextSchedule),
-          enabled: Number(nextEnabled),
-          kind: nextKind,
-          chat_id: nextChatId,
-          chat_key: nextChatKey,
-          next_run_at: nextRunAt,
-          updated_at: now,
-        })
-        .where("id", "=", id)
-        .returningAll()
-        .executeTakeFirst(),
+    const row = this.#db.get(
+      `UPDATE schedules SET title = ?, content = ?, schedule_json = ?, enabled = ?, kind = ?, chat_id = ?, chat_key = ?, next_run_at = ?, updated_at = ?
+       WHERE id = ? RETURNING *`,
+      patch.title ?? existing.title,
+      patch.content ?? existing.content,
+      JSON.stringify(nextSchedule),
+      Number(nextEnabled),
+      nextKind,
+      nextChatId,
+      nextKind && nextChatId ? makeChatKey(nextKind, nextChatId) : "",
+      nextEnabled ? computeNextRunAt(nextSchedule, now, timeZone) : null,
+      now,
+      id,
     );
-
     const record = row ? decodeSchedule(row) : null;
 
     if (record) {
-      this.#events.emit({
-        type: "schedule_update",
-        data: { id: record.id },
-      });
+      this.#events.emit({ type: "schedule_update", data: { id: record.id } });
     }
 
     return record;
   }
 
   public async remove(id: string): Promise<boolean> {
-    const deleted = await this.#database.writeTx(async (trx) => {
-      const res = await trx
-        .deleteFrom("schedules")
-        .where("id", "=", id)
-        .executeTakeFirst();
-
-      return Number(res.numDeletedRows) > 0;
-    });
+    const deleted =
+      this.#db.run("DELETE FROM schedules WHERE id = ?", id).changes > 0;
 
     if (deleted) {
-      this.#events.emit({
-        type: "schedule_update",
-        data: { id },
-      });
+      this.#events.emit({ type: "schedule_update", data: { id } });
     }
 
     return deleted;
   }
 
   public async due(now = Date.now()): Promise<ScheduleRecord[]> {
-    const rows = await this.#database.db
-      .selectFrom("schedules")
-      .selectAll()
-      .where("enabled", "=", 1)
-      .where("next_run_at", "is not", null)
-      .where("next_run_at", "<=", now)
-      .execute();
-
-    return rows.map(decodeSchedule);
+    return this.#db
+      .all(
+        "SELECT * FROM schedules WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?",
+        now,
+      )
+      .map(decodeSchedule);
   }
 
   public async markFired(
@@ -359,26 +304,26 @@ export class SchedulesStore {
     firedAt: number,
     timeZone: string,
   ): Promise<void> {
+    this.markFiredSync(record, firedAt, timeZone);
+  }
+
+  public markFiredSync(
+    record: ScheduleRecord,
+    firedAt: number,
+    timeZone: string,
+  ): void {
     const nextRunAt = computeNextRunAt(record.schedule, firedAt, timeZone);
     const stillEnabled =
       record.schedule.kind === "once" ? false : record.enabled;
 
-    await this.#database.writeTx(async (trx) => {
-      await trx
-        .updateTable("schedules")
-        .set({
-          last_run_at: firedAt,
-          next_run_at: stillEnabled ? nextRunAt : null,
-          enabled: Number(stillEnabled),
-          updated_at: Date.now(),
-        })
-        .where("id", "=", record.id)
-        .execute();
-    });
-
-    this.#events.emit({
-      type: "schedule_update",
-      data: { id: record.id },
-    });
+    this.#db.run(
+      "UPDATE schedules SET last_run_at = ?, next_run_at = ?, enabled = ?, updated_at = ? WHERE id = ?",
+      firedAt,
+      stillEnabled ? nextRunAt : null,
+      Number(stillEnabled),
+      Date.now(),
+      record.id,
+    );
+    this.#events.emit({ type: "schedule_update", data: { id: record.id } });
   }
 }

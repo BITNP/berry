@@ -27,18 +27,20 @@ import {
   NSpace,
   NSpin,
   NSwitch,
-  NTag,
   NText,
   useMessage,
 } from "naive-ui";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
 
 import { apiFetch } from "../api/client.ts";
+import type { ChatMessageView } from "../components/ChatMessageItem.vue";
+import ChatMessageItem from "../components/ChatMessageItem.vue";
 import ChronoVirtualList from "../components/ChronoVirtualList.vue";
 import TraceInspector from "../components/TraceInspector.vue";
 import { useLiveRefresh } from "../composables/useEventStream.ts";
-import type { AiTraceView, MessageTraceSummary } from "../utils/ai.ts";
+import { useQuerySync } from "../composables/useUrlQuery.ts";
+import { useIsMobile } from "../composables/useViewport.ts";
+import type { AiTraceView } from "../utils/ai.ts";
 import { formatTime } from "../utils/format.ts";
 
 type ChatKind = "group" | "private";
@@ -52,49 +54,24 @@ interface ChatRow {
   enabled: boolean;
   triggerMode: TriggerMode;
   stylePrompt?: string;
-  createdAt: number;
   updatedAt: number;
 }
 
-interface MessageAssetView {
-  id: number;
-  messageId: number;
-  kind: "image" | "audio" | "forward" | "file";
-  rawUrl: string;
-  filePath: string | null;
-  mimeType: string;
-  transcript: string | null;
-  status: "pending" | "ready" | "failed";
-  error: string | null;
-}
-
-interface ReactionAggregateView {
-  emojiId: string;
-  emojiName: string;
-  count: number;
-  userIds: string[];
-}
-
-interface ChatMessageView {
-  id: number;
-  onebotMessageId: string;
-  userId: string;
-  senderName: string;
-  text: string;
-  isBot: boolean;
-  mentionedBot: boolean;
-  recalledAt: number | null;
-  sentAt: number;
-  assets: MessageAssetView[];
-  reactions: ReactionAggregateView[];
-  traceSummary?: MessageTraceSummary;
-}
-
 const MESSAGE_PAGE_SIZE = 80;
+const TRIGGER_OPTIONS = [
+  { label: "智能观察", value: "smart_observe" },
+  { label: "仅提及", value: "mention_only" },
+  { label: "关闭", value: "off" },
+];
+const TRIGGER_LABELS: Record<TriggerMode, string> = {
+  smart_observe: "智能观察",
+  mention_only: "仅提及",
+  off: "关闭",
+};
 
-const route = useRoute();
-const router = useRouter();
+const { route, replaceQuery } = useQuerySync();
 const message = useMessage();
+const isMobile = useIsMobile(859);
 
 const loading = ref(false);
 const syncing = ref(false);
@@ -105,27 +82,25 @@ const filterKind = ref<"all" | ChatKind>(
     ? route.query.kind
     : "all",
 );
+const mobileShowDetail = ref(false);
 const busyBackfill = ref<string | null>(null);
 const busyDigest = ref<string | null>(null);
-
-const isMobile = ref(window.innerWidth < 860);
-const mobileShowDetail = ref(false);
+const collectingAssetId = ref<number | null>(null);
 
 const createModalOpen = ref(false);
 const creating = ref(false);
-const createForm = ref<{
-  kind: ChatKind;
-  chatId: string;
-  title: string;
-  enabled: boolean;
-  triggerMode: TriggerMode;
-}>({
+const createForm = ref({
   kind: "group",
   chatId: "",
   title: "",
   enabled: true,
   triggerMode: "mention_only",
 });
+
+const styleModalOpen = ref(false);
+const styleDraft = ref("");
+const savingStyle = ref(false);
+const generatingStyle = ref(false);
 
 const selectedChatKey = ref<string | null>(null);
 const messageSearch = ref(
@@ -143,131 +118,70 @@ const traceLoading = ref(false);
 const traceError = ref<string | null>(null);
 const activeTraceMessage = ref<ChatMessageView | null>(null);
 const activeMessageTrace = ref<AiTraceView | null>(null);
-let traceRequestSeq = 0;
-
-const triggerOptions = [
-  { label: "智能观察", value: "smart_observe" },
-  { label: "仅提及", value: "mention_only" },
-  { label: "关闭", value: "off" },
-];
-
-const triggerLabelMap: Record<TriggerMode, string> = {
-  smart_observe: "智能观察",
-  mention_only: "仅提及",
-  off: "关闭",
-};
+let traceReqSeq = 0;
 
 const filteredChats = computed(() => {
   const kw = filterText.value.trim().toLowerCase();
 
-  return chats.value.filter((chat) => {
-    if (filterKind.value !== "all" && chat.kind !== filterKind.value) {
-      return false;
-    }
-
-    if (!kw) {
-      return true;
-    }
-
-    return (
-      chat.title.toLowerCase().includes(kw) ||
-      chat.chatId.includes(kw) ||
-      chat.chatKey.toLowerCase().includes(kw)
-    );
-  });
+  return chats.value.filter(
+    (c) =>
+      (filterKind.value === "all" || c.kind === filterKind.value) &&
+      (!kw ||
+        c.title.toLowerCase().includes(kw) ||
+        c.chatId.includes(kw) ||
+        c.chatKey.toLowerCase().includes(kw)),
+  );
 });
 
 const activeChat = computed(
   () => chats.value.find((c) => c.chatKey === selectedChatKey.value) ?? null,
 );
 
-function updateViewport() {
-  isMobile.value = window.innerWidth < 860;
+const chatAvatar = (row: ChatRow) =>
+  `/api/admin/avatars/${row.kind === "group" ? "group" : "user"}/${row.chatId}`;
 
-  if (!isMobile.value) {
-    mobileShowDetail.value = false;
-  }
+function syncUrl() {
+  replaceQuery({
+    chatKey: selectedChatKey.value,
+    kind: filterKind.value === "all" ? undefined : filterKind.value,
+    q: filterText.value,
+    search: messageSearch.value,
+  });
 }
 
-function avatarUrlForChat(row: ChatRow): string {
-  const kind = row.kind === "group" ? "group" : "user";
-
-  return `/api/admin/avatars/${kind}/${row.chatId}`;
-}
-
-async function loadChats(options: { silent?: boolean } = {}) {
-  if (!options.silent) {
+async function loadChats(silent = false) {
+  if (!silent) {
     loading.value = true;
   }
 
   try {
-    const res = await apiFetch<{ items: ChatRow[] }>("/api/admin/chats");
-
-    chats.value = res.items;
+    chats.value = (
+      await apiFetch<{ items: ChatRow[] }>("/api/admin/chats")
+    ).items;
   } catch (err) {
-    if (!options.silent) {
+    if (!silent) {
       message.error(err instanceof Error ? err.message : "加载会话列表失败");
     }
   } finally {
-    if (!options.silent) {
+    if (!silent) {
       loading.value = false;
     }
   }
 }
 
-function syncQuery() {
-  const next: Record<string, string> = {};
-
-  if (selectedChatKey.value) {
-    next.chatKey = selectedChatKey.value;
-  }
-
-  if (filterKind.value !== "all") {
-    next.kind = filterKind.value;
-  }
-
-  const trimmedChatQ = filterText.value.trim();
-
-  if (trimmedChatQ) {
-    next.q = trimmedChatQ;
-  }
-
-  const trimmedSearch = messageSearch.value.trim();
-
-  if (trimmedSearch) {
-    next.search = trimmedSearch;
-  }
-
-  const currentKeys = Object.keys(route.query).filter((k) => {
-    const v = route.query[k];
-
-    return typeof v === "string" && v !== "";
-  });
-  const nextKeys = Object.keys(next);
-
-  if (
-    currentKeys.length !== nextKeys.length ||
-    !nextKeys.every((k) => route.query[k] === next[k])
-  ) {
-    void router.replace({ query: next });
-  }
-}
-
 async function selectChat(
   row: ChatRow,
-  options: { syncQuery?: boolean; preserveSearch?: boolean } = {},
+  opts: { syncQuery?: boolean; preserveSearch?: boolean } = {},
 ) {
-  const shouldSync = options.syncQuery ?? true;
   const changed = selectedChatKey.value !== row.chatKey;
 
   selectedChatKey.value = row.chatKey;
-
   if (isMobile.value) {
     mobileShowDetail.value = true;
   }
 
   if (changed) {
-    if (!options.preserveSearch) {
+    if (!opts.preserveSearch) {
       messageSearch.value = "";
     }
 
@@ -275,8 +189,8 @@ async function selectChat(
     hasOlderMessages.value = false;
   }
 
-  if (shouldSync) {
-    syncQuery();
+  if (opts.syncQuery ?? true) {
+    syncUrl();
   }
 
   await loadMessages();
@@ -310,18 +224,19 @@ async function handleCreateChat() {
   creating.value = true;
 
   try {
-    const payload =
-      createForm.value.kind === "private"
-        ? {
-            kind: createForm.value.kind,
-            chatId: createForm.value.chatId,
-            title: createForm.value.title,
-            enabled: createForm.value.enabled,
-          }
-        : createForm.value;
+    const f = createForm.value;
     const saved = await apiFetch<ChatRow>("/api/admin/chats", {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(
+        f.kind === "private"
+          ? {
+              kind: f.kind,
+              chatId: f.chatId,
+              title: f.title,
+              enabled: f.enabled,
+            }
+          : f,
+      ),
     });
 
     createModalOpen.value = false;
@@ -334,7 +249,6 @@ async function handleCreateChat() {
     };
     message.success("已保存会话");
     await loadChats();
-
     const created = chats.value.find((c) => c.chatKey === saved.chatKey);
 
     if (created) {
@@ -349,23 +263,18 @@ async function handleCreateChat() {
 
 async function patchChat(
   row: ChatRow,
-  patch: Partial<{
-    enabled: boolean;
-    triggerMode: TriggerMode;
-    title: string;
-    stylePrompt: string;
-  }>,
+  patch: Partial<
+    Pick<ChatRow, "enabled" | "triggerMode" | "title" | "stylePrompt">
+  >,
 ) {
   try {
-    const updated = await apiFetch<ChatRow>(
-      `/api/admin/chats/${encodeURIComponent(row.chatKey)}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify(patch),
-      },
+    Object.assign(
+      row,
+      await apiFetch<ChatRow>(
+        `/api/admin/chats/${encodeURIComponent(row.chatKey)}`,
+        { method: "PATCH", body: JSON.stringify(patch) },
+      ),
     );
-
-    Object.assign(row, updated);
     message.success("会话配置已更新");
   } catch (err) {
     message.error(err instanceof Error ? err.message : "更新会话失败");
@@ -391,7 +300,6 @@ async function handleBackfill(row: ChatRow) {
         ? "已到历史起点，没有更早的消息可补录"
         : `历史补录完成：新增 ${res.imported} / 拉取 ${res.total} 条`,
     );
-
     if (activeChat.value?.chatKey === row.chatKey) {
       await loadMessages();
     }
@@ -408,10 +316,7 @@ async function handleDigest(row: ChatRow) {
   try {
     await apiFetch(
       `/api/admin/chats/${encodeURIComponent(row.chatKey)}/digest`,
-      {
-        method: "POST",
-        body: JSON.stringify({ lookbackHours: 24 }),
-      },
+      { method: "POST", body: JSON.stringify({ lookbackHours: 24 }) },
     );
     message.success("群聊摘要任务已入队");
   } catch (err) {
@@ -419,16 +324,6 @@ async function handleDigest(row: ChatRow) {
   } finally {
     busyDigest.value = null;
   }
-}
-
-const styleModalOpen = ref(false);
-const styleDraft = ref("");
-const savingStyle = ref(false);
-const generatingStyle = ref(false);
-
-function openStyleModal(row: ChatRow) {
-  styleDraft.value = row.stylePrompt ?? "";
-  styleModalOpen.value = true;
 }
 
 async function handleGenerateStyle() {
@@ -439,7 +334,7 @@ async function handleGenerateStyle() {
   generatingStyle.value = true;
 
   try {
-    const res = await apiFetch<{ ok: boolean; chat: ChatRow }>(
+    const res = await apiFetch<{ chat: ChatRow }>(
       `/api/admin/chats/${encodeURIComponent(activeChat.value.chatKey)}/style/generate`,
       { method: "POST" },
     );
@@ -469,6 +364,23 @@ async function handleSaveStyle() {
   }
 }
 
+function fetchChatMessages(
+  chatKey: string,
+  params: Record<string, string | number | undefined>,
+) {
+  const qs = new URLSearchParams();
+
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== "") {
+      qs.set(k, String(v));
+    }
+  }
+
+  return apiFetch<{ items: ChatMessageView[] }>(
+    `/api/admin/chats/${encodeURIComponent(chatKey)}/messages?${qs.toString()}`,
+  );
+}
+
 async function loadMessages() {
   if (!activeChat.value) {
     return;
@@ -479,15 +391,10 @@ async function loadMessages() {
   loadingMessages.value = true;
 
   try {
-    const qs = new URLSearchParams({ limit: String(MESSAGE_PAGE_SIZE) });
-
-    if (messageSearch.value.trim()) {
-      qs.set("search", messageSearch.value.trim());
-    }
-
-    const res = await apiFetch<{ items: ChatMessageView[] }>(
-      `/api/admin/chats/${encodeURIComponent(targetKey)}/messages?${qs.toString()}`,
-    );
+    const res = await fetchChatMessages(targetKey, {
+      limit: MESSAGE_PAGE_SIZE,
+      search: messageSearch.value.trim(),
+    });
 
     if (activeChat.value?.chatKey !== targetKey) {
       return;
@@ -512,31 +419,23 @@ async function loadOlderMessages() {
     return;
   }
 
-  const oldest = messages.value[0];
   const targetKey = activeChat.value.chatKey;
 
   loadingOlderMessages.value = true;
 
   try {
-    const qs = new URLSearchParams({
-      limit: String(MESSAGE_PAGE_SIZE),
-      beforeId: String(oldest.id),
+    const res = await fetchChatMessages(targetKey, {
+      limit: MESSAGE_PAGE_SIZE,
+      beforeId: messages.value[0]!.id,
+      search: messageSearch.value.trim(),
     });
-
-    if (messageSearch.value.trim()) {
-      qs.set("search", messageSearch.value.trim());
-    }
-
-    const res = await apiFetch<{ items: ChatMessageView[] }>(
-      `/api/admin/chats/${encodeURIComponent(targetKey)}/messages?${qs.toString()}`,
-    );
 
     if (activeChat.value?.chatKey !== targetKey) {
       return;
     }
 
-    const existingIds = new Set(messages.value.map((m) => m.id));
-    const older = res.items.filter((m) => !existingIds.has(m.id));
+    const existing = new Set(messages.value.map((m) => m.id));
+    const older = res.items.filter((m) => !existing.has(m.id));
 
     if (older.length > 0) {
       messages.value = [...older, ...messages.value];
@@ -550,6 +449,7 @@ async function loadOlderMessages() {
   }
 }
 
+// Reconcile tail updates (recalls, asset transcripts, reactions, traceSummary) AND catch >30 bursts via afterId.
 async function pollLatestMessages() {
   if (
     !activeChat.value ||
@@ -562,27 +462,48 @@ async function pollLatestMessages() {
   const targetKey = activeChat.value.chatKey;
 
   try {
-    const res = await apiFetch<{ items: ChatMessageView[] }>(
-      `/api/admin/chats/${encodeURIComponent(targetKey)}/messages?limit=30`,
-    );
+    const prevLastId = messages.value.at(-1)?.id ?? 0;
+    const latest = (
+      await fetchChatMessages(targetKey, { limit: MESSAGE_PAGE_SIZE })
+    ).items;
 
     if (activeChat.value?.chatKey !== targetKey) {
       return;
     }
 
     if (messages.value.length === 0) {
-      messages.value = res.items;
-      hasOlderMessages.value = res.items.length >= 30;
+      messages.value = latest;
+      hasOlderMessages.value = latest.length >= MESSAGE_PAGE_SIZE;
 
       return;
     }
 
-    const existingIds = new Set(messages.value.map((m) => m.id));
-    const fresh = res.items.filter((m) => !existingIds.has(m.id));
+    let mergedIncoming = latest;
 
-    if (fresh.length > 0) {
-      messages.value = [...messages.value, ...fresh];
+    if (prevLastId > 0 && latest.length > 0 && latest[0]!.id > prevLastId) {
+      const gap = (
+        await fetchChatMessages(targetKey, {
+          limit: 200,
+          afterId: prevLastId,
+        })
+      ).items;
+
+      mergedIncoming = [...gap, ...latest];
     }
+
+    const byId = new Map<number, ChatMessageView>();
+
+    for (const m of messages.value) {
+      byId.set(m.id, m);
+    }
+
+    for (const m of mergedIncoming) {
+      byId.set(m.id, m);
+    }
+
+    messages.value = [...byId.values()].sort(
+      (a, b) => a.sentAt - b.sentAt || a.id - b.id,
+    );
   } catch {
     // Keep existing timeline on transient SSE refresh errors.
   }
@@ -603,7 +524,7 @@ useLiveRefresh({
 useLiveRefresh({
   events: ["message_update", "delivery_update"],
   debounceMs: 600,
-  refresh: () => loadChats({ silent: true }),
+  refresh: () => loadChats(true),
 });
 
 async function handleInject() {
@@ -632,33 +553,8 @@ async function handleInject() {
   }
 }
 
-function handleComposerKeydown(e: KeyboardEvent) {
-  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-    e.preventDefault();
-    void handleInject();
-  }
-}
-
-function gateActionMeta(
-  action: MessageTraceSummary["gateAction"],
-): { label: string; type: "primary" | "success" | "default" } | null {
-  if (action === "reply") {
-    return { label: "分流 · 回复", type: "primary" };
-  }
-
-  if (action === "memory") {
-    return { label: "分流 · 记忆", type: "success" };
-  }
-
-  if (action === "ignore") {
-    return { label: "分流 · 忽略", type: "default" };
-  }
-
-  return null;
-}
-
 async function openMessageTrace(msg: ChatMessageView) {
-  const reqId = ++traceRequestSeq;
+  const seq = ++traceReqSeq;
 
   activeTraceMessage.value = msg;
   activeMessageTrace.value = null;
@@ -671,26 +567,20 @@ async function openMessageTrace(msg: ChatMessageView) {
       `/api/admin/messages/${msg.id}/trace`,
     );
 
-    if (reqId !== traceRequestSeq) {
-      return;
+    if (seq === traceReqSeq) {
+      activeMessageTrace.value = trace;
     }
-
-    activeMessageTrace.value = trace;
   } catch (err) {
-    if (reqId !== traceRequestSeq) {
-      return;
+    if (seq === traceReqSeq) {
+      traceError.value =
+        err instanceof Error ? err.message : "加载消息 AI 追踪失败";
     }
-
-    traceError.value =
-      err instanceof Error ? err.message : "加载消息 AI 追踪失败";
   } finally {
-    if (reqId === traceRequestSeq) {
+    if (seq === traceReqSeq) {
       traceLoading.value = false;
     }
   }
 }
-
-const collectingAssetId = ref<number | null>(null);
 
 async function collectAssetAsSticker(assetId: number) {
   collectingAssetId.value = assetId;
@@ -711,43 +601,17 @@ async function collectAssetAsSticker(assetId: number) {
   }
 }
 
-function assetKindLabel(kind: MessageAssetView["kind"]): string {
-  switch (kind) {
-    case "image": {
-      return "图片识别";
-    }
-
-    case "audio": {
-      return "语音转写";
-    }
-
-    case "forward": {
-      return "合并转发";
-    }
-
-    default: {
-      return "附件";
-    }
-  }
-}
-
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
-let chatFilterTimer: ReturnType<typeof setTimeout> | null = null;
+let filterTimer: ReturnType<typeof setTimeout> | null = null;
 
-watch(filterKind, () => {
-  syncQuery();
-});
-
+watch(filterKind, syncUrl);
 watch(filterText, () => {
-  if (chatFilterTimer) {
-    clearTimeout(chatFilterTimer);
+  if (filterTimer) {
+    clearTimeout(filterTimer);
   }
 
-  chatFilterTimer = setTimeout(() => {
-    syncQuery();
-  }, 240);
+  filterTimer = setTimeout(syncUrl, 240);
 });
-
 watch(messageSearch, () => {
   if (!activeChat.value) {
     return;
@@ -758,40 +622,41 @@ watch(messageSearch, () => {
   }
 
   searchTimer = setTimeout(() => {
-    syncQuery();
+    syncUrl();
     void loadMessages();
   }, 260);
 });
-
+watch(isMobile, (mobile) => {
+  if (!mobile) {
+    mobileShowDetail.value = false;
+  }
+});
 watch(
   () => route.query,
   (q) => {
     const nextKind: "all" | ChatKind =
       q.kind === "group" || q.kind === "private" ? q.kind : "all";
+    const nextQ = typeof q.q === "string" ? q.q : "";
+    const nextSearch = typeof q.search === "string" ? q.search : "";
+    const nextKey =
+      (typeof q.chatKey === "string" && q.chatKey) ||
+      (typeof q.chat === "string" && q.chat) ||
+      "";
 
     if (nextKind !== filterKind.value) {
       filterKind.value = nextKind;
     }
 
-    const nextQ = typeof q.q === "string" ? q.q : "";
-
     if (nextQ !== filterText.value) {
       filterText.value = nextQ;
     }
-
-    const nextSearch = typeof q.search === "string" ? q.search : "";
 
     if (nextSearch !== messageSearch.value) {
       messageSearch.value = nextSearch;
     }
 
-    const nextChatKey =
-      (typeof q.chatKey === "string" && q.chatKey) ||
-      (typeof q.chat === "string" && q.chat) ||
-      "";
-
-    if (nextChatKey && nextChatKey !== selectedChatKey.value) {
-      const match = chats.value.find((c) => c.chatKey === nextChatKey);
+    if (nextKey && nextKey !== selectedChatKey.value) {
+      const match = chats.value.find((c) => c.chatKey === nextKey);
 
       if (match) {
         void selectChat(match, { syncQuery: false, preserveSearch: true });
@@ -801,41 +666,27 @@ watch(
 );
 
 onMounted(async () => {
-  window.addEventListener("resize", updateViewport);
   await loadChats();
-
   const queryChat =
     (typeof route.query.chatKey === "string" && route.query.chatKey) ||
     (typeof route.query.chat === "string" && route.query.chat) ||
     "";
+  const target =
+    (queryChat && chats.value.find((c) => c.chatKey === queryChat)) ||
+    (isMobile.value ? null : chats.value[0]);
 
-  if (queryChat) {
-    const match = chats.value.find((c) => c.chatKey === queryChat);
-
-    if (match) {
-      await selectChat(match, { syncQuery: false, preserveSearch: true });
-
-      return;
-    }
-  }
-
-  if (!isMobile.value && chats.value.length > 0) {
-    await selectChat(chats.value[0], {
-      syncQuery: false,
-      preserveSearch: true,
-    });
+  if (target) {
+    await selectChat(target, { syncQuery: false, preserveSearch: true });
   }
 });
 
 onUnmounted(() => {
-  window.removeEventListener("resize", updateViewport);
-
   if (searchTimer) {
     clearTimeout(searchTimer);
   }
 
-  if (chatFilterTimer) {
-    clearTimeout(chatFilterTimer);
+  if (filterTimer) {
+    clearTimeout(filterTimer);
   }
 });
 </script>
@@ -845,12 +696,12 @@ onUnmounted(() => {
     <div class="chats-workspace">
       <NCard
         v-show="!isMobile || !mobileShowDetail"
-        class="chats-sider"
+        class="chats-pane"
         content-style="padding: 10px; display: flex; flex-direction: column; gap: 8px; height: 100%; min-height: 0;"
         size="small"
       >
         <div class="sider-top">
-          <span class="sider-heading">会话 ({{ chats.length }})</span>
+          <strong>会话 ({{ chats.length }})</strong>
           <NSpace :size="4">
             <NButton
               :loading="syncing"
@@ -899,7 +750,6 @@ onUnmounted(() => {
             class="py-empty"
             description="暂无匹配会话"
           />
-
           <button
             v-for="chat in filteredChats"
             :key="chat.chatKey"
@@ -911,33 +761,28 @@ onUnmounted(() => {
             type="button"
             @click="selectChat(chat)"
           >
-            <NAvatar
-              class="chat-row-avatar"
-              round
-              :size="34"
-              :src="avatarUrlForChat(chat)"
-            />
+            <NAvatar round :size="34" :src="chatAvatar(chat)" />
             <div class="chat-row-main">
               <div class="chat-row-head">
                 <span class="chat-row-title">
                   {{ chat.title || chat.chatId }}
                 </span>
-                <span class="chat-row-time tabular">
+                <span class="chat-row-sub tabular">
                   {{ formatTime(chat.updatedAt) }}
                 </span>
               </div>
-              <div class="chat-row-sub">
+              <div class="chat-row-meta">
                 <span class="status-dot" :class="chat.enabled ? 'on' : 'off'" />
-                <span class="chat-row-mode">
+                <span>
                   {{
                     chat.kind === "private"
                       ? chat.enabled
                         ? "私聊"
                         : "已停用"
-                      : triggerLabelMap[chat.triggerMode]
+                      : TRIGGER_LABELS[chat.triggerMode]
                   }}
                 </span>
-                <span class="mono chat-row-id">{{ chat.chatId }}</span>
+                <span class="mono ml-auto chat-row-id">{{ chat.chatId }}</span>
               </div>
             </div>
           </button>
@@ -946,7 +791,7 @@ onUnmounted(() => {
 
       <NCard
         v-show="!isMobile || mobileShowDetail"
-        class="chats-main"
+        class="chats-pane"
         content-style="padding: 0; display: flex; flex-direction: column; height: 100%; min-height: 0;"
         size="small"
       >
@@ -963,35 +808,36 @@ onUnmounted(() => {
                   <ChevronLeft :size="16" />
                 </template>
               </NButton>
-              <NAvatar round :size="32" :src="avatarUrlForChat(activeChat)" />
-              <div class="chat-header-meta">
+              <NAvatar round :size="32" :src="chatAvatar(activeChat)" />
+              <div class="chat-row-main">
                 <div class="chat-header-title">
                   {{ activeChat.title || activeChat.chatId }}
                 </div>
-                <div class="mono chat-header-key">{{ activeChat.chatKey }}</div>
+                <div class="mono muted chat-row-sub">
+                  {{ activeChat.chatKey }}
+                </div>
               </div>
             </div>
 
-            <div class="chat-header-controls">
+            <NSpace align="center" :size="8" wrap>
               <NSpace align="center" :size="6">
                 <NText class="sub-note" depth="3">启用</NText>
                 <NSwitch
                   size="small"
                   :value="activeChat.enabled"
                   @update:value="
-                    (val: boolean) => patchChat(activeChat!, { enabled: val })
+                    (v: boolean) => patchChat(activeChat!, { enabled: v })
                   "
                 />
               </NSpace>
               <NSelect
                 v-if="activeChat.kind === 'group'"
-                class="w-115"
-                :options="triggerOptions"
+                class="w-sm"
+                :options="TRIGGER_OPTIONS"
                 size="small"
                 :value="activeChat.triggerMode"
                 @update:value="
-                  (val: TriggerMode) =>
-                    patchChat(activeChat!, { triggerMode: val })
+                  (v: TriggerMode) => patchChat(activeChat!, { triggerMode: v })
                 "
               />
               <NButton
@@ -1021,14 +867,17 @@ onUnmounted(() => {
                 v-if="activeChat.kind === 'group'"
                 secondary
                 size="small"
-                @click="openStyleModal(activeChat)"
+                @click="
+                  styleDraft = activeChat.stylePrompt ?? '';
+                  styleModalOpen = true;
+                "
               >
                 <template #icon>
                   <Sparkles :size="13" />
                 </template>
                 群风格
               </NButton>
-            </div>
+            </NSpace>
           </div>
 
           <div class="chat-search-bar">
@@ -1067,141 +916,12 @@ onUnmounted(() => {
               @load-older="loadOlderMessages"
             >
               <template #default="{ item: msg }">
-                <div class="timeline-row">
-                  <div class="timeline-item" :class="{ bot: msg.isBot }">
-                    <NAvatar
-                      round
-                      :size="28"
-                      :src="`/api/admin/avatars/user/${msg.userId}`"
-                    />
-                    <div class="timeline-body">
-                      <div class="timeline-meta">
-                        <span class="sender-name">
-                          {{ msg.senderName || msg.userId }}
-                        </span>
-                        <span class="mono sender-id">{{ msg.userId }}</span>
-                        <NTag v-if="msg.isBot" size="tiny" type="primary">
-                          树莓娘
-                        </NTag>
-                        <NTag v-if="msg.mentionedBot" size="tiny" type="info">
-                          @提及
-                        </NTag>
-                        <NTag v-if="msg.recalledAt" size="tiny" type="warning">
-                          已撤回
-                        </NTag>
-                        <span class="tabular msg-time">
-                          {{ formatTime(msg.sentAt) }}
-                        </span>
-                      </div>
-
-                      <div class="msg-text">{{ msg.text }}</div>
-
-                      <div v-if="msg.assets.length > 0" class="asset-list">
-                        <div
-                          v-for="asset in msg.assets"
-                          :key="asset.id"
-                          class="asset-card"
-                        >
-                          <a
-                            v-if="asset.kind === 'image' && asset.filePath"
-                            :href="`/api/admin/assets/${asset.id}/raw`"
-                            rel="noreferrer"
-                            target="_blank"
-                          >
-                            <img
-                              alt="消息图片"
-                              class="asset-image"
-                              loading="lazy"
-                              :src="`/api/admin/assets/${asset.id}/raw`"
-                            />
-                          </a>
-                          <div
-                            v-if="asset.kind === 'image' && asset.filePath"
-                            class="asset-actions"
-                          >
-                            <NButton
-                              :loading="collectingAssetId === asset.id"
-                              quaternary
-                              size="tiny"
-                              @click="collectAssetAsSticker(asset.id)"
-                            >
-                              收进表情包库
-                            </NButton>
-                          </div>
-                          <div
-                            v-if="asset.transcript || asset.error"
-                            class="asset-note"
-                          >
-                            <NTag class="mr-xs" size="tiny">
-                              {{ assetKindLabel(asset.kind) }}
-                            </NTag>
-                            <NText v-if="asset.transcript">
-                              {{ asset.transcript }}
-                            </NText>
-                            <NText v-else-if="asset.error" type="error">
-                              {{ asset.error }}
-                            </NText>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div v-if="msg.reactions.length > 0" class="reaction-row">
-                        <NTag
-                          v-for="reaction in msg.reactions"
-                          :key="reaction.emojiId"
-                          round
-                          size="small"
-                        >
-                          {{ reaction.emojiName }} × {{ reaction.count }}
-                        </NTag>
-                      </div>
-
-                      <div v-if="msg.traceSummary?.hasTrace" class="trace-bar">
-                        <NTag
-                          v-if="gateActionMeta(msg.traceSummary.gateAction)"
-                          size="tiny"
-                          :title="msg.traceSummary.gateReason || undefined"
-                          :type="
-                            gateActionMeta(msg.traceSummary.gateAction)?.type
-                          "
-                        >
-                          {{
-                            gateActionMeta(msg.traceSummary.gateAction)?.label
-                          }}
-                        </NTag>
-                        <NTag
-                          v-if="msg.traceSummary.aiErrors > 0"
-                          size="tiny"
-                          type="error"
-                        >
-                          AI 异常 · {{ msg.traceSummary.aiErrors }}/{{
-                            msg.traceSummary.aiCalls
-                          }}
-                        </NTag>
-                        <span
-                          v-else-if="msg.traceSummary.aiCalls > 0"
-                          class="trace-bar-meta tabular"
-                        >
-                          AI {{ msg.traceSummary.aiCalls }} 步
-                        </span>
-                        <span
-                          v-if="msg.traceSummary.gateReason"
-                          class="trace-bar-reason"
-                        >
-                          {{ msg.traceSummary.gateReason }}
-                        </span>
-                        <button
-                          class="trace-bar-btn"
-                          type="button"
-                          @click="openMessageTrace(msg)"
-                        >
-                          <Sparkles :size="12" />
-                          <span>查看追踪</span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
+                <ChatMessageItem
+                  :collecting-asset-id
+                  :msg
+                  @collect-sticker="collectAssetAsSticker"
+                  @open-trace="openMessageTrace"
+                />
               </template>
             </ChronoVirtualList>
           </div>
@@ -1213,7 +933,14 @@ onUnmounted(() => {
               placeholder="向该会话下发管理指令唤醒树莓娘（Ctrl+Enter 发送）"
               size="small"
               type="textarea"
-              @keydown="handleComposerKeydown"
+              @keydown="
+                (e: KeyboardEvent) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleInject();
+                  }
+                }
+              "
             />
             <NButton
               :disabled="!injectContent.trim()"
@@ -1263,7 +990,7 @@ onUnmounted(() => {
             v-model:value="createForm.title"
             :placeholder="
               createForm.kind === 'private'
-                ? '留空自动获取用户昵称'
+                ? '留空自动获取昵称'
                 : '留空自动获取群名'
             "
           />
@@ -1271,7 +998,7 @@ onUnmounted(() => {
         <NFormItem v-if="createForm.kind === 'group'" label="触发策略">
           <NSelect
             v-model:value="createForm.triggerMode"
-            :options="triggerOptions"
+            :options="TRIGGER_OPTIONS"
           />
         </NFormItem>
         <NFormItem label="启用状态">
@@ -1288,16 +1015,16 @@ onUnmounted(() => {
 
     <NModal
       v-model:show="styleModalOpen"
+      class="modal-md"
       preset="card"
-      :style="{ width: '560px', maxWidth: '94vw' }"
       title="分群表达风格"
     >
       <NForm label-placement="top" size="small">
-        <NFormItem label="风格提示（按当前群动态注入，留空沿用默认）">
+        <NFormItem label="风格提示（留空沿用默认）">
           <NInput
             v-model:value="styleDraft"
             maxlength="600"
-            placeholder="例如：本群技术讨论为主，回复直给简洁；偶尔接一两句轻量梗即可"
+            placeholder="例如：本群技术讨论为主，回复直给简洁"
             :rows="5"
             show-count
             type="textarea"
@@ -1346,9 +1073,7 @@ onUnmounted(() => {
         <div v-if="traceLoading" class="trace-drawer-state">
           <NSpin size="medium" />
         </div>
-        <NAlert v-else-if="traceError" type="error">
-          {{ traceError }}
-        </NAlert>
+        <NAlert v-else-if="traceError" type="error">{{ traceError }}</NAlert>
         <TraceInspector
           v-else-if="activeMessageTrace"
           hide-jump-to-chat
@@ -1376,23 +1101,18 @@ onUnmounted(() => {
   min-height: 0;
 }
 
-.chats-sider,
-.chats-main {
+.chats-pane {
   height: 100%;
   min-height: 0;
   overflow: hidden;
 }
 
-.sider-top {
+.sider-top,
+.chat-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-}
-
-.sider-heading {
-  font-size: 14px;
-  font-weight: 600;
+  gap: 10px;
 }
 
 .kind-switch {
@@ -1412,7 +1132,6 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding-right: 2px;
 }
 
 .chat-row {
@@ -1427,17 +1146,14 @@ onUnmounted(() => {
   color: inherit;
   text-align: left;
   cursor: pointer;
-  transition:
-    background-color 0.14s ease,
-    border-color 0.14s ease;
 }
 
-.chat-row:hover {
+.chat-row:hover,
+.chat-row.active {
   background: var(--berry-inset);
 }
 
 .chat-row.active {
-  background: var(--berry-inset);
   border-color: var(--berry-accent);
 }
 
@@ -1445,43 +1161,44 @@ onUnmounted(() => {
   opacity: 0.62;
 }
 
-.chat-row-avatar {
-  flex-shrink: 0;
-}
-
 .chat-row-main {
   flex: 1;
   min-width: 0;
 }
 
-.chat-row-head {
+.chat-row-head,
+.chat-row-meta {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
+  align-items: center;
   gap: 6px;
 }
 
-.chat-row-title {
-  font-size: 13px;
-  font-weight: 600;
+.chat-row-head {
+  justify-content: space-between;
+}
+
+.chat-row-meta {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--berry-muted);
+}
+
+.chat-row-title,
+.chat-row-id,
+.chat-header-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.chat-row-time {
-  font-size: 11px;
-  color: var(--berry-muted);
-  flex-shrink: 0;
+.chat-row-title {
+  font-weight: 600;
 }
 
 .chat-row-sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 2px;
   font-size: 11px;
   color: var(--berry-muted);
+  flex-shrink: 0;
 }
 
 .status-dot {
@@ -1492,30 +1209,15 @@ onUnmounted(() => {
 }
 
 .status-dot.on {
-  background: #18a058;
+  background: var(--berry-success);
 }
 
 .status-dot.off {
   background: var(--berry-muted);
 }
 
-.chat-row-mode {
-  flex-shrink: 0;
-}
-
-.chat-row-id {
-  margin-left: auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .chat-header {
-  display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--berry-border);
   flex-shrink: 0;
@@ -1528,29 +1230,9 @@ onUnmounted(() => {
   min-width: 0;
 }
 
-.chat-header-meta {
-  min-width: 0;
-}
-
 .chat-header-title {
   font-size: 15px;
   font-weight: 600;
-  line-height: 1.25;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.chat-header-key {
-  font-size: 11px;
-  color: var(--berry-muted);
-}
-
-.chat-header-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
 }
 
 .chat-search-bar {
@@ -1582,161 +1264,17 @@ onUnmounted(() => {
   gap: 8px;
   padding: 10px 14px;
   border-top: 1px solid var(--berry-border);
-  background: var(--berry-surface);
   flex-shrink: 0;
 }
 
-.chat-empty-wrap {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-
-.timeline-row {
-  padding-bottom: 10px;
-}
-
-.timeline-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--berry-border);
-  border-radius: 6px;
-  background: var(--berry-surface);
-}
-
-.timeline-item.bot {
-  background: var(--berry-inset);
-}
-
-.timeline-body {
-  flex: 1;
-  min-width: 0;
-}
-
-.timeline-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 4px;
-}
-
-.sender-name {
-  font-weight: 600;
-}
-
-.sender-id {
-  font-size: 11px;
-  color: var(--berry-muted);
-}
-
-.msg-time {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--berry-muted);
-}
-
-.msg-text {
-  white-space: pre-wrap;
-  word-break: break-word;
-  line-height: 1.55;
-}
-
-.asset-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.asset-card {
-  padding: 8px;
-  border-radius: 6px;
-  border: 1px solid var(--berry-border);
-  background: var(--berry-inset);
-}
-
-.asset-image {
-  display: block;
-  max-width: 240px;
-  max-height: 180px;
-  border-radius: 4px;
-  object-fit: contain;
-}
-
-.asset-note {
-  margin-top: 6px;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.reaction-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.trace-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  padding-top: 6px;
-  border-top: 1px dashed var(--berry-border);
-  font-size: 11px;
-}
-
-.trace-bar-meta {
-  color: var(--berry-muted);
-}
-
-.trace-bar-reason {
-  color: var(--berry-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 340px;
-}
-
-.trace-bar-btn {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border: 1px solid var(--berry-border);
-  border-radius: 4px;
-  background: transparent;
-  color: var(--berry-accent);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  transition:
-    background-color 0.14s ease,
-    border-color 0.14s ease;
-}
-
-.trace-bar-btn:hover {
-  background: var(--berry-inset);
-  border-color: var(--berry-accent);
-}
-
-.trace-bar-btn:focus-visible {
-  outline: 2px solid var(--berry-accent);
-  outline-offset: 1px;
-}
-
+.chat-empty-wrap,
 .trace-drawer-state {
+  flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
   min-height: 200px;
+  padding: 24px;
 }
 
 @media (max-width: 859px) {
@@ -1748,10 +1286,7 @@ onUnmounted(() => {
     grid-template-columns: 1fr;
   }
 
-  .chat-header {
-    padding: 8px 10px;
-  }
-
+  .chat-header,
   .chat-search-bar,
   .chat-stream-wrap,
   .chat-composer {

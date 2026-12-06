@@ -1,4 +1,4 @@
-import type { Static } from "typebox";
+import type { Static, TProperties } from "typebox";
 import { Type } from "typebox";
 import * as Value from "typebox/value";
 
@@ -10,6 +10,15 @@ export const DEFAULT_PERSONA = `你是北京理工大学网络开拓者协会（
 
 export const DEFAULT_BOT_APPEARANCE =
   "由网协数字媒体部（现数字媒体中心）设计的日系二次元萌系/Q版少女：珊瑚橙粉色（桃粉偏橙）长双马尾、齐刘海带呆毛、左侧一股细麻花辫，紫色渐变大眼睛；头戴白底粉内耳长兔耳发箍，双马尾扎有白绿条纹蝴蝶结发饰与明黄色丝带，双耳垂挂红果绿叶浆果状细长吊坠耳饰；身穿粉白配色露肩荷叶边连衣裙（胸前白色交叉绑带、领口浅紫颈环配红橙蝴蝶结、白色灯笼长袖、裙摆白色心形花边）搭白色过膝袜。并非动物（如奶牛、猫、狗等）、蓝发或其他发色角色，也非三次元真人。";
+
+const section = <T extends TProperties>(properties: T) =>
+  Type.Object(properties, { default: {}, additionalProperties: false });
+
+const intRange = (minimum: number, maximum: number, def: number) =>
+  Type.Integer({ minimum, maximum, default: def });
+
+const digitList = () =>
+  Type.Array(Type.String({ pattern: "^\\d+$" }), { default: [] });
 
 export const scheduleSpecSchema = Type.Union([
   Type.Object({
@@ -72,235 +81,135 @@ export const mcpServerSchema = Type.Object(
 
 export const runtimeSettingsSchema = Type.Object(
   {
-    bot: Type.Object(
-      {
-        botQQ: Type.String({ pattern: "^\\d*$", default: "" }),
-        names: Type.Array(Type.String(), {
-          default: ["树莓娘", "树莓", "berry"],
-        }),
-        personaPrompt: Type.String({ default: DEFAULT_PERSONA }),
-        appearance: Type.String({ default: DEFAULT_BOT_APPEARANCE }),
-        timezone: Type.String({ default: "Asia/Shanghai" }),
-        paused: Type.Boolean({ default: false }),
-        replyPaceMinMs: Type.Integer({
-          minimum: 0,
-          maximum: 5000,
-          default: 600,
-        }),
-        replyPaceMaxMs: Type.Integer({
-          minimum: 0,
-          maximum: 8000,
-          default: 1800,
-        }),
-      },
-      { default: {}, additionalProperties: false },
-    ),
-    mainModel: Type.Object(
-      {
-        baseURL: Type.String({ default: "https://api.openai.com/v1" }),
-        apiKey: Type.String({ default: "" }),
-        model: Type.String({ default: "gpt-4.1-mini" }),
-        contextTokens: Type.Integer({ minimum: 8192, default: 128_000 }),
-        maxOutputTokens: Type.Integer({ minimum: 256, default: 4096 }),
-        temperature: Type.Number({ minimum: 0, maximum: 2, default: 0.3 }),
-        timeoutMs: Type.Integer({ minimum: 1000, default: 120_000 }),
-        thinkingEffort: Type.Union(
-          [
-            Type.Literal("none"),
-            Type.Literal("low"),
-            Type.Literal("medium"),
-            Type.Literal("high"),
-          ],
-          { default: "none" },
-        ),
-        taskThinkingEffort: Type.Record(Type.String(), thinkingEffortSchema, {
-          default: {},
-        }),
-        taskMaxOutputTokens: Type.Record(
-          Type.String(),
-          Type.Integer({ minimum: 64, maximum: 65_536 }),
-          { default: {} },
-        ),
-      },
-      { default: {}, additionalProperties: false },
-    ),
-    gateModel: Type.Object(
-      {
-        baseURL: Type.String({ default: "https://api.openai.com/v1" }),
-        apiKey: Type.String({ default: "" }),
-        model: Type.String({ default: "gpt-4.1-nano" }),
-        minConfidence: Type.Number({ minimum: 0, maximum: 1, default: 0.65 }),
-        failClosed: Type.Boolean({ default: true }),
-        batchWindowMs: Type.Integer({
-          minimum: 100,
-          maximum: 10_000,
-          default: 1000,
-        }),
-        contextMessages: Type.Integer({ minimum: 0, maximum: 40, default: 15 }),
-        timeoutMs: Type.Integer({ minimum: 1000, default: 25_000 }),
-        cooldownWindowMinutes: Type.Integer({
-          minimum: 1,
-          maximum: 60,
-          default: 10,
-        }),
-        proactiveSoftLimit: Type.Integer({
-          minimum: 0,
-          maximum: 50,
-          default: 5,
-        }),
-        cooldownMinConfidence: Type.Number({
-          minimum: 0,
-          maximum: 1,
-          default: 0.82,
-        }),
-      },
-      { default: {}, additionalProperties: false },
-    ),
-    policy: Type.Object(
-      {
-        privateDefaultEnabled: Type.Boolean({ default: true }),
-        privateAccessMode: Type.Union(
-          [
-            Type.Literal("all"),
-            Type.Literal("members_and_admins"),
-            Type.Literal("admins_only"),
-          ],
-          { default: "all" },
-        ),
-        groupDefaultMode: Type.Union(
-          [
-            Type.Literal("off"),
-            Type.Literal("mention_only"),
-            Type.Literal("smart_observe"),
-          ],
-          { default: "mention_only" },
-        ),
-        adminBypassGate: Type.Boolean({ default: true }),
-        adminQQs: Type.Array(Type.String({ pattern: "^\\d+$" }), {
-          default: [],
-        }),
-        allowedGroups: Type.Array(Type.String({ pattern: "^\\d+$" }), {
-          default: [],
-        }),
-      },
-      { default: {}, additionalProperties: false },
-    ),
-    guildAutomation: Type.Object(
-      {
-        enabled: Type.Boolean({ default: false }),
-        pollSeconds: Type.Integer({ minimum: 10, default: 60 }),
-        dueReminderEnabled: Type.Boolean({ default: true }),
-        dueAdvanceHours: Type.Number({ minimum: 0.5, default: 24 }),
-        assignmentsEnabled: Type.Boolean({ default: true }),
-        weeklyReportEnabled: Type.Boolean({ default: true }),
-        weeklySchedule: Type.Union([scheduleSpecSchema, Type.Null()], {
-          default: null,
-        }),
-        weeklyFolderId: Type.String({ default: "" }),
-      },
-      { default: {}, additionalProperties: false },
-    ),
-    bunko: Type.Object(
-      {
-        autoRecordFolderId: Type.String({ default: "" }),
-      },
-      { default: {}, additionalProperties: false },
-    ),
-    groupDigest: Type.Object(
-      {
-        enabled: Type.Boolean({ default: false }),
-        groups: Type.Array(Type.String({ pattern: "^\\d+$" }), { default: [] }),
-        intervalMinutes: Type.Integer({ minimum: 5, default: 60 }),
-        minMessages: Type.Integer({ minimum: 1, default: 3 }),
-        prompt: Type.String({
-          default: "整理这段时间内有价值的群聊讨论、技术结论、争议和后续事项。",
-        }),
-        folderId: Type.String({ default: "" }),
-      },
-      { default: {}, additionalProperties: false },
-    ),
+    bot: section({
+      botQQ: Type.String({ pattern: "^\\d*$", default: "" }),
+      names: Type.Array(Type.String(), {
+        default: ["树莓娘", "树莓", "berry"],
+      }),
+      personaPrompt: Type.String({ default: DEFAULT_PERSONA }),
+      appearance: Type.String({ default: DEFAULT_BOT_APPEARANCE }),
+      timezone: Type.String({ default: "Asia/Shanghai" }),
+      paused: Type.Boolean({ default: false }),
+      replyPaceMinMs: intRange(0, 5000, 600),
+      replyPaceMaxMs: intRange(0, 8000, 1800),
+    }),
+    mainModel: section({
+      baseURL: Type.String({ default: "https://api.openai.com/v1" }),
+      apiKey: Type.String({ default: "" }),
+      model: Type.String({ default: "gpt-4.1-mini" }),
+      contextTokens: Type.Integer({ minimum: 8192, default: 128_000 }),
+      maxOutputTokens: Type.Integer({ minimum: 256, default: 4096 }),
+      temperature: Type.Number({ minimum: 0, maximum: 2, default: 0.3 }),
+      timeoutMs: Type.Integer({ minimum: 1000, default: 120_000 }),
+      thinkingEffort: Type.Union(thinkingEffortSchema.anyOf, {
+        default: "none",
+      }),
+      taskThinkingEffort: Type.Record(Type.String(), thinkingEffortSchema, {
+        default: {},
+      }),
+      taskMaxOutputTokens: Type.Record(
+        Type.String(),
+        Type.Integer({ minimum: 64, maximum: 65_536 }),
+        { default: {} },
+      ),
+    }),
+    gateModel: section({
+      baseURL: Type.String({ default: "https://api.openai.com/v1" }),
+      apiKey: Type.String({ default: "" }),
+      model: Type.String({ default: "gpt-4.1-nano" }),
+      minConfidence: Type.Number({ minimum: 0, maximum: 1, default: 0.65 }),
+      failClosed: Type.Boolean({ default: true }),
+      batchWindowMs: intRange(100, 10_000, 1000),
+      contextMessages: intRange(0, 40, 15),
+      timeoutMs: Type.Integer({ minimum: 1000, default: 25_000 }),
+      cooldownWindowMinutes: intRange(1, 60, 10),
+      proactiveSoftLimit: intRange(0, 50, 5),
+      cooldownMinConfidence: Type.Number({
+        minimum: 0,
+        maximum: 1,
+        default: 0.82,
+      }),
+    }),
+    policy: section({
+      privateDefaultEnabled: Type.Boolean({ default: true }),
+      privateAccessMode: Type.Union(
+        [
+          Type.Literal("all"),
+          Type.Literal("members_and_admins"),
+          Type.Literal("admins_only"),
+        ],
+        { default: "all" },
+      ),
+      groupDefaultMode: Type.Union(
+        [
+          Type.Literal("off"),
+          Type.Literal("mention_only"),
+          Type.Literal("smart_observe"),
+        ],
+        { default: "mention_only" },
+      ),
+      adminBypassGate: Type.Boolean({ default: true }),
+      adminQQs: digitList(),
+      allowedGroups: digitList(),
+    }),
+    guildAutomation: section({
+      enabled: Type.Boolean({ default: false }),
+      pollSeconds: Type.Integer({ minimum: 10, default: 60 }),
+      dueReminderEnabled: Type.Boolean({ default: true }),
+      dueAdvanceHours: Type.Number({ minimum: 0.5, default: 24 }),
+      assignmentsEnabled: Type.Boolean({ default: true }),
+      weeklyReportEnabled: Type.Boolean({ default: true }),
+      weeklySchedule: Type.Union([scheduleSpecSchema, Type.Null()], {
+        default: null,
+      }),
+      weeklyFolderId: Type.String({ default: "" }),
+    }),
+    bunko: section({
+      autoRecordFolderId: Type.String({ default: "" }),
+    }),
+    groupDigest: section({
+      enabled: Type.Boolean({ default: false }),
+      groups: digitList(),
+      intervalMinutes: Type.Integer({ minimum: 5, default: 60 }),
+      minMessages: Type.Integer({ minimum: 1, default: 3 }),
+      prompt: Type.String({
+        default: "整理这段时间内有价值的群聊讨论、技术结论、争议和后续事项。",
+      }),
+      folderId: Type.String({ default: "" }),
+    }),
     mcpServers: Type.Array(mcpServerSchema, { default: [] }),
-    media: Type.Object(
-      {
-        autoAnalyzeImages: Type.Boolean({ default: true }),
-        visionBaseURL: Type.String({ default: "" }),
-        visionApiKey: Type.String({ default: "" }),
-        visionModel: Type.String({ default: "" }),
-        autoTranscribeAudio: Type.Boolean({ default: false }),
-        audioBaseURL: Type.String({ default: "" }),
-        audioApiKey: Type.String({ default: "" }),
-        audioModel: Type.String({ default: "whisper-1" }),
-        expandForwards: Type.Boolean({ default: true }),
-      },
-      { default: {}, additionalProperties: false },
-    ),
-    social: Type.Object(
-      {
-        styleDistillEnabled: Type.Boolean({ default: false }),
-        styleDistillIntervalHours: Type.Integer({
-          minimum: 1,
-          maximum: 168,
-          default: 24,
-        }),
-        styleDistillMinMessages: Type.Integer({
-          minimum: 10,
-          maximum: 500,
-          default: 30,
-        }),
-        jargonLearnEnabled: Type.Boolean({ default: false }),
-        jargonIntervalHours: Type.Integer({
-          minimum: 1,
-          maximum: 168,
-          default: 12,
-        }),
-        jargonMinMessages: Type.Integer({
-          minimum: 10,
-          maximum: 500,
-          default: 30,
-        }),
-        jargonAutoApprove: Type.Boolean({ default: false }),
-        impressionUpdateEnabled: Type.Boolean({ default: false }),
-        impressionIntervalHours: Type.Integer({
-          minimum: 1,
-          maximum: 168,
-          default: 24,
-        }),
-        impressionMinMessages: Type.Integer({
-          minimum: 3,
-          maximum: 200,
-          default: 8,
-        }),
-        stickerCollectEnabled: Type.Boolean({ default: false }),
-        stickerAutoApprove: Type.Boolean({ default: false }),
-        stickerMaxCount: Type.Integer({
-          minimum: 10,
-          maximum: 2000,
-          default: 200,
-        }),
-      },
-      { default: {}, additionalProperties: false },
-    ),
-    storage: Type.Object(
-      {
-        autoPurgeEnabled: Type.Boolean({ default: true }),
-        llmTracesRetentionDays: Type.Integer({
-          minimum: 1,
-          maximum: 365,
-          default: 7,
-        }),
-        archivedTapeRetentionDays: Type.Integer({
-          minimum: 1,
-          maximum: 365,
-          default: 7,
-        }),
-        runtimeLogsRetentionDays: Type.Integer({
-          minimum: 1,
-          maximum: 365,
-          default: 14,
-        }),
-      },
-      { default: {}, additionalProperties: false },
-    ),
+    media: section({
+      autoAnalyzeImages: Type.Boolean({ default: true }),
+      visionBaseURL: Type.String({ default: "" }),
+      visionApiKey: Type.String({ default: "" }),
+      visionModel: Type.String({ default: "" }),
+      autoTranscribeAudio: Type.Boolean({ default: false }),
+      audioBaseURL: Type.String({ default: "" }),
+      audioApiKey: Type.String({ default: "" }),
+      audioModel: Type.String({ default: "whisper-1" }),
+      expandForwards: Type.Boolean({ default: true }),
+    }),
+    social: section({
+      styleDistillEnabled: Type.Boolean({ default: false }),
+      styleDistillIntervalHours: intRange(1, 168, 24),
+      styleDistillMinMessages: intRange(10, 500, 30),
+      jargonLearnEnabled: Type.Boolean({ default: false }),
+      jargonIntervalHours: intRange(1, 168, 12),
+      jargonMinMessages: intRange(10, 500, 30),
+      jargonAutoApprove: Type.Boolean({ default: false }),
+      impressionUpdateEnabled: Type.Boolean({ default: false }),
+      impressionIntervalHours: intRange(1, 168, 24),
+      impressionMinMessages: intRange(3, 200, 8),
+      stickerCollectEnabled: Type.Boolean({ default: false }),
+      stickerAutoApprove: Type.Boolean({ default: false }),
+      stickerMaxCount: intRange(10, 2000, 200),
+    }),
+    storage: section({
+      autoPurgeEnabled: Type.Boolean({ default: true }),
+      llmTracesRetentionDays: intRange(1, 365, 7),
+      archivedTapeRetentionDays: intRange(1, 365, 7),
+      runtimeLogsRetentionDays: intRange(1, 365, 14),
+    }),
   },
   { additionalProperties: false },
 );
@@ -310,12 +219,8 @@ export type McpServerConfig = Static<typeof mcpServerSchema>;
 
 export const seedSettingsFromEnv = (env: EnvConfig): RuntimeSettings =>
   parseSettings({
-    bot: {
-      botQQ: env.botQQ,
-    },
-    policy: {
-      allowedGroups: env.allowedGroups,
-    },
+    bot: { botQQ: env.botQQ },
+    policy: { allowedGroups: env.allowedGroups },
     mainModel: {
       baseURL: env.mainBaseUrl,
       apiKey: env.mainApiKey,
@@ -371,6 +276,14 @@ export function parseSettings(input: unknown): RuntimeSettings {
   return defaulted;
 }
 
+const NO_THINKING_PURPOSES = new Set([
+  "compaction",
+  "impression_update",
+  "jargon_distill",
+  "memory_update",
+  "style_distill",
+]);
+
 export function resolveThinkingEffort(
   settings: RuntimeSettings,
   purpose: string,
@@ -393,13 +306,7 @@ export function resolveThinkingEffort(
 
   const base = settings.mainModel.thinkingEffort;
 
-  if (
-    purpose === "memory_update" ||
-    purpose === "compaction" ||
-    purpose === "style_distill" ||
-    purpose === "jargon_distill" ||
-    purpose === "impression_update"
-  ) {
+  if (NO_THINKING_PURPOSES.has(purpose)) {
     return "none";
   }
 

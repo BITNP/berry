@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, RefreshCw, Trash2, Upload } from "@lucide/vue";
+import { Check, RefreshCw, Upload } from "@lucide/vue";
 import type { DataTableColumns } from "naive-ui";
 import {
   NButton,
@@ -11,7 +11,6 @@ import {
   NImage,
   NInput,
   NModal,
-  NPopconfirm,
   NSelect,
   NSpace,
   NSwitch,
@@ -20,36 +19,36 @@ import {
   useMessage,
 } from "naive-ui";
 import { h, onMounted, onUnmounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
 
 import { apiFetch } from "../api/client.ts";
+import { useQuerySync } from "../composables/useUrlQuery.ts";
 import { formatTime } from "../utils/format.ts";
+import {
+  REVIEW_STATUS_OPTIONS,
+  renderDeleteButton,
+  renderEditButton,
+  renderRowActions,
+} from "../utils/table.ts";
 
 type StickerStatus = "approved" | "pending";
 
 interface StickerRow {
   id: number;
-  sha256: string;
-  filePath: string;
-  mimeType: string;
   meaning: string;
   tags: string[];
-  sourceChatKey: string;
   status: StickerStatus;
   enabled: boolean;
   useCount: number;
   reviewedBy: string | null;
   reviewedAt: number | null;
-  createdAt: number;
   updatedAt: number;
 }
 
-const route = useRoute();
-const router = useRouter();
-const message = useMessage();
-
 const parseStatus = (raw: unknown): StickerStatus | null =>
   raw === "approved" || raw === "pending" ? raw : null;
+
+const { route, replaceQuery } = useQuerySync();
+const message = useMessage();
 
 const loading = ref(false);
 const saving = ref(false);
@@ -59,46 +58,10 @@ const filterSearch = ref(
   typeof route.query.q === "string" ? route.query.q : "",
 );
 
-async function loadStickers() {
-  loading.value = true;
-
-  try {
-    const params = new URLSearchParams();
-
-    if (filterStatus.value) {
-      params.set("status", filterStatus.value);
-    }
-
-    if (filterSearch.value.trim()) {
-      params.set("search", filterSearch.value.trim());
-    }
-
-    const qs = params.toString();
-    const res = await apiFetch<{ items: StickerRow[] }>(
-      `/api/admin/stickers${qs ? `?${qs}` : ""}`,
-    );
-
-    items.value = res.items;
-  } catch (err) {
-    message.error(err instanceof Error ? err.message : "加载表情包库失败");
-  } finally {
-    loading.value = false;
-  }
-}
-
 const modalOpen = ref(false);
 const editingId = ref<number | null>(null);
-const form = ref({
-  meaning: "",
-  tags: [] as string[],
-  status: "approved",
-  enabled: true,
-});
-
-const uploadModalOpen = ref(false);
-const uploading = ref(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
-const uploadForm = ref({
+const form = ref({
   dataUrl: "",
   filename: "",
   meaning: "",
@@ -107,8 +70,37 @@ const uploadForm = ref({
   enabled: true,
 });
 
+async function loadStickers() {
+  loading.value = true;
+
+  try {
+    const qs = new URLSearchParams();
+
+    if (filterStatus.value) {
+      qs.set("status", filterStatus.value);
+    }
+
+    if (filterSearch.value.trim()) {
+      qs.set("search", filterSearch.value.trim());
+    }
+
+    const q = qs.toString();
+
+    items.value = (
+      await apiFetch<{ items: StickerRow[] }>(
+        `/api/admin/stickers${q ? `?${q}` : ""}`,
+      )
+    ).items;
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "加载表情包库失败");
+  } finally {
+    loading.value = false;
+  }
+}
+
 function openUpload() {
-  uploadForm.value = {
+  editingId.value = null;
+  form.value = {
     dataUrl: "",
     filename: "",
     meaning: "",
@@ -120,7 +112,20 @@ function openUpload() {
     fileInputRef.value.value = "";
   }
 
-  uploadModalOpen.value = true;
+  modalOpen.value = true;
+}
+
+function openEdit(row: StickerRow) {
+  editingId.value = row.id;
+  form.value = {
+    dataUrl: "",
+    filename: "",
+    meaning: row.meaning,
+    tags: [...row.tags],
+    status: row.status,
+    enabled: row.enabled,
+  };
+  modalOpen.value = true;
 }
 
 function readPickedFile(file: File | undefined) {
@@ -138,128 +143,74 @@ function readPickedFile(file: File | undefined) {
 
   reader.addEventListener("load", () => {
     if (typeof reader.result === "string") {
-      uploadForm.value.dataUrl = reader.result;
-      uploadForm.value.filename = file.name || "clipboard-image.png";
+      form.value.dataUrl = reader.result;
+      form.value.filename = file.name || "clipboard-image.png";
     }
   });
   reader.readAsDataURL(file);
 }
 
-function handleFileChange(event: Event) {
-  const input = event.target as HTMLInputElement;
-
-  readPickedFile(input.files?.[0]);
-}
-
-function handleDrop(event: DragEvent) {
-  readPickedFile(event.dataTransfer?.files[0]);
-}
-
-function extractClipboardImage(event: ClipboardEvent): File | null {
-  const items = event.clipboardData?.items;
-
-  if (items) {
-    for (const item of items) {
-      if (item.kind === "file" && item.type.startsWith("image/")) {
-        const file = item.getAsFile();
-
-        if (file) {
-          return file;
-        }
-      }
-    }
-  }
-
-  const files = event.clipboardData?.files;
-
-  if (files) {
-    for (const file of files) {
-      if (file.type.startsWith("image/")) {
-        return file;
-      }
-    }
-  }
-
-  return null;
-}
-
 function handlePaste(event: ClipboardEvent) {
-  if (modalOpen.value) {
+  if (modalOpen.value && editingId.value !== null) {
     return;
   }
 
-  const image = extractClipboardImage(event);
+  const file =
+    [...(event.clipboardData?.items ?? [])]
+      .find((i) => i.kind === "file" && i.type.startsWith("image/"))
+      ?.getAsFile() ??
+    [...(event.clipboardData?.files ?? [])].find((f) =>
+      f.type.startsWith("image/"),
+    );
 
-  if (!image) {
+  if (!file) {
     return;
   }
 
   event.preventDefault();
-  if (!uploadModalOpen.value) {
+  if (!modalOpen.value) {
     openUpload();
   }
 
-  readPickedFile(image);
-}
-
-async function handleUpload() {
-  if (!uploadForm.value.dataUrl) {
-    message.warning("请先选择一张图片");
-
-    return;
-  }
-
-  uploading.value = true;
-
-  try {
-    const res = await apiFetch<{ created: boolean }>(
-      "/api/admin/stickers/upload",
-      {
-        method: "POST",
-        body: JSON.stringify(uploadForm.value),
-      },
-    );
-
-    uploadModalOpen.value = false;
-    message.success(
-      res.created ? "已上传并上架表情包" : "表情包已存在，已更新信息",
-    );
-    await loadStickers();
-  } catch (err) {
-    message.error(err instanceof Error ? err.message : "上传失败");
-  } finally {
-    uploading.value = false;
-  }
-}
-
-function openEdit(row: StickerRow) {
-  editingId.value = row.id;
-  form.value = {
-    meaning: row.meaning,
-    tags: [...row.tags],
-    status: row.status,
-    enabled: row.enabled,
-  };
-  modalOpen.value = true;
+  readPickedFile(file);
 }
 
 async function handleSave() {
-  if (editingId.value === null) {
+  if (editingId.value === null && !form.value.dataUrl) {
+    message.warning("请先选择一张图片");
+
     return;
   }
 
   saving.value = true;
 
   try {
-    await apiFetch(`/api/admin/stickers/${editingId.value}`, {
-      method: "PATCH",
-      body: JSON.stringify(form.value),
-    });
+    if (editingId.value === null) {
+      const res = await apiFetch<{ created: boolean }>(
+        "/api/admin/stickers/upload",
+        { method: "POST", body: JSON.stringify(form.value) },
+      );
+
+      message.success(
+        res.created ? "已上传并上架表情包" : "表情包已存在，已更新信息",
+      );
+    } else {
+      await apiFetch(`/api/admin/stickers/${editingId.value}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          meaning: form.value.meaning,
+          tags: form.value.tags,
+          status: form.value.status,
+          enabled: form.value.enabled,
+        }),
+      });
+      message.success("表情包已更新");
+    }
+
     modalOpen.value = false;
-    message.success("表情包已更新");
     await loadStickers();
   } catch (err) {
-    message.error(err instanceof Error ? err.message : "更新失败");
+    message.error(err instanceof Error ? err.message : "保存失败");
   } finally {
     saving.value = false;
   }
@@ -270,15 +221,13 @@ async function patchSticker(
   patch: Partial<{ status: StickerStatus; enabled: boolean }>,
 ) {
   try {
-    const updated = await apiFetch<StickerRow>(
-      `/api/admin/stickers/${row.id}`,
-      {
+    Object.assign(
+      row,
+      await apiFetch<StickerRow>(`/api/admin/stickers/${row.id}`, {
         method: "PATCH",
         body: JSON.stringify(patch),
-      },
+      }),
     );
-
-    Object.assign(row, updated);
     message.success("已更新");
   } catch (err) {
     message.error(err instanceof Error ? err.message : "更新失败");
@@ -306,7 +255,7 @@ const columns: DataTableColumns<StickerRow> = [
         width: 48,
         height: 48,
         objectFit: "contain",
-        style: "border-radius: 6px; background: var(--bg-soft);",
+        style: "border-radius: 6px; background: var(--berry-inset);",
       }),
   },
   {
@@ -346,19 +295,18 @@ const columns: DataTableColumns<StickerRow> = [
     key: "reviewedBy",
     width: 110,
     ellipsis: { tooltip: true },
-    render: (row) => {
-      if (!row.reviewedBy) {
-        return h(NText, { depth: 3 }, { default: () => "—" });
-      }
-
-      return row.reviewedAt
+    render: (row) =>
+      row.reviewedBy
         ? h(
             "span",
-            { title: `${row.reviewedBy} · ${formatTime(row.reviewedAt)}` },
+            {
+              title: row.reviewedAt
+                ? `${row.reviewedBy} · ${formatTime(row.reviewedAt)}`
+                : undefined,
+            },
             row.reviewedBy,
           )
-        : row.reviewedBy;
-    },
+        : h(NText, { depth: 3 }, { default: () => "—" }),
   },
   {
     title: "启用",
@@ -368,16 +316,12 @@ const columns: DataTableColumns<StickerRow> = [
       h(NSwitch, {
         size: "small",
         value: row.enabled,
-        onUpdateValue: (val: boolean) => {
-          void patchSticker(row, { enabled: val });
+        onUpdateValue: (v: boolean) => {
+          void patchSticker(row, { enabled: v });
         },
       }),
   },
-  {
-    title: "使用",
-    key: "useCount",
-    width: 65,
-  },
+  { title: "使用", key: "useCount", width: 65 },
   {
     title: "收录时间",
     key: "updatedAt",
@@ -389,7 +333,7 @@ const columns: DataTableColumns<StickerRow> = [
     key: "actions",
     width: 155,
     render: (row) =>
-      h(NSpace, { size: 4, wrap: false }, () => [
+      renderRowActions([
         ...(row.status === "pending"
           ? [
               h(
@@ -402,68 +346,22 @@ const columns: DataTableColumns<StickerRow> = [
                     void patchSticker(row, { status: "approved" });
                   },
                 },
-                {
-                  icon: () => h(Check, { size: 12 }),
-                  default: () => "通过",
-                },
+                { icon: () => h(Check, { size: 12 }), default: () => "通过" },
               ),
             ]
           : []),
-        h(
-          NButton,
-          { size: "tiny", secondary: true, onClick: () => openEdit(row) },
-          { default: () => "编辑" },
-        ),
-        h(
-          NPopconfirm,
-          {
-            onPositiveClick: () => {
-              void handleDelete(row);
-            },
-          },
-          {
-            trigger: () =>
-              h(
-                NButton,
-                {
-                  "size": "tiny",
-                  "quaternary": true,
-                  "type": "error",
-                  "aria-label": "删除",
-                },
-                { icon: () => h(Trash2, { size: 13 }) },
-              ),
-            default: () => "确定删除这张表情包？",
-          },
-        ),
+        renderEditButton(() => openEdit(row), true),
+        renderDeleteButton("确定删除这张表情包？", () => handleDelete(row)),
       ]),
   },
 ];
 
-function syncQuery() {
-  const nextQuery: Record<string, string> = {};
-
-  if (filterStatus.value) {
-    nextQuery.status = filterStatus.value;
-  }
-
-  if (filterSearch.value.trim()) {
-    nextQuery.q = filterSearch.value.trim();
-  }
-
-  void router.replace({ query: nextQuery });
-}
-
-function handleSearch() {
-  syncQuery();
+function syncAndLoad() {
+  replaceQuery({ status: filterStatus.value, q: filterSearch.value });
   void loadStickers();
 }
 
-watch(filterStatus, () => {
-  syncQuery();
-  void loadStickers();
-});
-
+watch(filterStatus, syncAndLoad);
 watch(
   () => route.query,
   (q) => {
@@ -485,10 +383,7 @@ onMounted(() => {
   window.addEventListener("paste", handlePaste);
   void loadStickers();
 });
-
-onUnmounted(() => {
-  window.removeEventListener("paste", handlePaste);
-});
+onUnmounted(() => window.removeEventListener("paste", handlePaste));
 </script>
 
 <template>
@@ -509,25 +404,22 @@ onUnmounted(() => {
     <div class="filter-bar">
       <NSelect
         v-model:value="filterStatus"
-        class="w-135"
+        class="w-sm"
         clearable
-        :options="[
-          { label: '已通过', value: 'approved' },
-          { label: '待审核', value: 'pending' },
-        ]"
+        :options="REVIEW_STATUS_OPTIONS"
         placeholder="全部审核状态"
         size="small"
       />
       <NInput
         v-model:value="filterSearch"
-        class="w-220"
+        class="w-lg"
         clearable
         placeholder="搜含义 / 标签 / 审核人"
         size="small"
-        @clear="handleSearch"
-        @keyup.enter="handleSearch"
+        @clear="syncAndLoad"
+        @keyup.enter="syncAndLoad"
       />
-      <NButton :loading size="small" @click="handleSearch">
+      <NButton :loading size="small" @click="syncAndLoad">
         <template #icon>
           <RefreshCw :size="14" />
         </template>
@@ -550,14 +442,56 @@ onUnmounted(() => {
       v-model:show="modalOpen"
       class="modal-md"
       preset="card"
-      title="编辑表情包"
+      :title="editingId === null ? '上传表情包' : '编辑表情包'"
     >
       <NForm label-placement="top" size="small">
+        <NFormItem
+          v-if="editingId === null"
+          label="图片文件（PNG / JPG / GIF / WebP，最大 8 MB）"
+        >
+          <div
+            class="upload-dropzone"
+            @click="fileInputRef?.click()"
+            @dragover.prevent
+            @drop.prevent="
+              (e: DragEvent) => readPickedFile(e.dataTransfer?.files[0])
+            "
+          >
+            <input
+              ref="fileInputRef"
+              accept="image/png,image/jpeg,image/gif,image/webp"
+              class="hidden-file"
+              type="file"
+              @change="
+                (e: Event) =>
+                  readPickedFile((e.target as HTMLInputElement).files?.[0])
+              "
+            />
+            <img
+              v-if="form.dataUrl"
+              alt="表情包预览"
+              class="upload-preview"
+              :src="form.dataUrl"
+            />
+            <div class="upload-meta">
+              <NText strong>
+                {{ form.filename || "点击选择、拖拽或直接 Ctrl+V 粘贴图片" }}
+              </NText>
+              <NText class="sub-note" depth="3">
+                {{
+                  form.dataUrl ? "点击、拖拽或 Ctrl+V 替换" : "支持剪贴板粘贴"
+                }}
+              </NText>
+            </div>
+          </div>
+        </NFormItem>
+
         <NFormItem label="含义描述">
           <NInput
             v-model:value="form.meaning"
             maxlength="200"
-            :rows="3"
+            placeholder="留空默认使用文件名"
+            :rows="2"
             show-count
             type="textarea"
           />
@@ -565,107 +499,27 @@ onUnmounted(() => {
         <NFormItem label="情绪标签">
           <NDynamicTags v-model:value="form.tags" />
         </NFormItem>
-        <NFormItem label="审核状态">
-          <NSelect
-            v-model:value="form.status"
-            :options="[
-              { label: '已通过', value: 'approved' },
-              { label: '待审核', value: 'pending' },
-            ]"
-          />
-        </NFormItem>
-        <NFormItem label="启用">
-          <NSwitch v-model:value="form.enabled" />
-        </NFormItem>
-        <NSpace justify="end">
-          <NButton @click="modalOpen = false">取消</NButton>
-          <NButton :loading="saving" type="primary" @click="handleSave">
-            保存
-          </NButton>
-        </NSpace>
-      </NForm>
-    </NModal>
-
-    <NModal
-      v-model:show="uploadModalOpen"
-      class="modal-md"
-      preset="card"
-      title="上传表情包"
-    >
-      <NForm label-placement="top" size="small">
-        <NFormItem label="图片文件（PNG / JPG / GIF / WebP，最大 8 MB）">
-          <div
-            class="upload-dropzone"
-            @click="fileInputRef?.click()"
-            @dragover.prevent
-            @drop.prevent="handleDrop"
-          >
-            <input
-              ref="fileInputRef"
-              accept="image/png,image/jpeg,image/gif,image/webp"
-              class="hidden-file-input"
-              type="file"
-              @change="handleFileChange"
-            />
-            <img
-              v-if="uploadForm.dataUrl"
-              alt="表情包预览"
-              class="upload-preview"
-              :src="uploadForm.dataUrl"
-            />
-            <div class="upload-meta">
-              <NText strong>
-                {{
-                  uploadForm.filename || "点击选择、拖拽或直接 Ctrl+V 粘贴图片"
-                }}
-              </NText>
-              <NText class="sub-note" depth="3">
-                {{
-                  uploadForm.dataUrl
-                    ? "点击、拖拽或 Ctrl+V 可替换图片"
-                    : "支持在弹窗内或表情包库页面直接粘贴剪贴板图片"
-                }}
-              </NText>
-            </div>
-          </div>
-        </NFormItem>
-        <NFormItem label="含义描述">
-          <NInput
-            v-model:value="uploadForm.meaning"
-            maxlength="180"
-            placeholder="例如：「回应了你的消息」整活梗图，留空默认使用文件名"
-            :rows="2"
-            show-count
-            type="textarea"
-          />
-        </NFormItem>
-        <NFormItem label="情绪标签">
-          <NDynamicTags v-model:value="uploadForm.tags" />
-        </NFormItem>
         <NSpace :size="20">
           <NFormItem label="审核状态">
             <NSelect
-              v-model:value="uploadForm.status"
-              class="w-135"
-              :options="[
-                { label: '已通过', value: 'approved' },
-                { label: '待审核', value: 'pending' },
-              ]"
+              v-model:value="form.status"
+              class="w-sm"
+              :options="REVIEW_STATUS_OPTIONS"
             />
           </NFormItem>
-          <NFormItem label="立即启用">
-            <NSwitch v-model:value="uploadForm.enabled" />
+          <NFormItem label="启用">
+            <NSwitch v-model:value="form.enabled" />
           </NFormItem>
         </NSpace>
         <NSpace justify="end">
-          <NButton @click="uploadModalOpen = false">取消</NButton>
+          <NButton @click="modalOpen = false">取消</NButton>
           <NButton
-            :disabled="!uploadForm.dataUrl"
-            :loading="uploading"
+            :disabled="editingId === null && !form.dataUrl"
+            :loading="saving"
             type="primary"
-            @click="handleUpload"
+            @click="handleSave"
           >
-            上传并上架
+            {{ editingId === null ? "上传并上架" : "保存" }}
           </NButton>
         </NSpace>
       </NForm>
@@ -684,14 +538,13 @@ onUnmounted(() => {
   border-radius: 8px;
   background: var(--berry-inset);
   cursor: pointer;
-  transition: border-color 0.15s ease;
 }
 
 .upload-dropzone:hover {
-  border-color: var(--berry-accent, #e11d48);
+  border-color: var(--berry-accent);
 }
 
-.hidden-file-input {
+.hidden-file {
   display: none;
 }
 

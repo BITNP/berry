@@ -17,10 +17,10 @@ import { ref } from "vue";
 
 import { apiFetch } from "../../api/client.ts";
 import { useChatOptions } from "../../composables/useChatOptions.ts";
+import { gateActionMeta } from "../../utils/ai.ts";
 
 interface DryRunResponse {
   result: {
-    messageId: number;
     action: "reply" | "memory" | "ignore";
     confidence: number;
     reason: string;
@@ -46,15 +46,6 @@ const form = ref({
   text: "树莓娘，能帮忙查一下上周公会看板上还有哪些没做完吗？",
   recentContextText: "硅草: 今天服务器刚部署完\n王润泽: 周末例会定在周日晚上",
 });
-
-const actionMap: Record<
-  DryRunResponse["result"]["action"],
-  { text: string; type: "success" | "info" | "default" }
-> = {
-  reply: { text: "回复", type: "success" },
-  memory: { text: "记入记忆", type: "info" },
-  ignore: { text: "忽略", type: "default" },
-};
 
 async function handleRun() {
   if (!form.value.text.trim()) {
@@ -97,8 +88,8 @@ async function handleRun() {
 <template>
   <NModal
     v-model:show="show"
+    class="modal-md"
     preset="card"
-    :style="{ width: '520px', maxWidth: '94vw' }"
     title="小模型分流试跑"
   >
     <NForm label-placement="top" size="small">
@@ -107,7 +98,7 @@ async function handleRun() {
           v-model:value="form.chatKey"
           filterable
           :options="chatOptions"
-          placeholder="选择已有会话或输入 group:群号"
+          placeholder="选择会话或输入 group:群号"
           tag
         />
       </NFormItem>
@@ -115,24 +106,16 @@ async function handleRun() {
         <NSelect
           v-model:value="form.triggerMode"
           :options="[
-            { label: '智能观察（smart_observe）', value: 'smart_observe' },
-            { label: '仅提及（mention_only）', value: 'mention_only' },
+            { label: '智能观察', value: 'smart_observe' },
+            { label: '仅提及', value: 'mention_only' },
           ]"
         />
       </NFormItem>
       <NFormItem label="发送者">
-        <NSpace class="w-full">
-          <NInput
-            v-model:value="form.senderName"
-            class="w-190"
-            placeholder="昵称"
-          />
-          <NInput
-            v-model:value="form.userId"
-            class="w-190"
-            placeholder="QQ 号"
-          />
-        </NSpace>
+        <div class="form-grid-2 w-full">
+          <NInput v-model:value="form.senderName" placeholder="昵称" />
+          <NInput v-model:value="form.userId" placeholder="QQ 号" />
+        </div>
       </NFormItem>
       <NFormItem label="标记">
         <NSpace :size="20">
@@ -150,7 +133,7 @@ async function handleRun() {
           </NSpace>
         </NSpace>
       </NFormItem>
-      <NFormItem label="模拟近期群聊上下文（每行一条）">
+      <NFormItem label="模拟近期上下文（每行一条）">
         <NInput
           v-model:value="form.recentContextText"
           :rows="3"
@@ -165,11 +148,17 @@ async function handleRun() {
       </NButton>
     </NForm>
 
-    <NCard v-if="result" class="mt-lg" size="small" title="判定结果">
+    <NCard v-if="result" class="mt-md" size="small" title="判定结果">
       <NSpace :size="8" vertical>
         <NSpace align="center" :size="8">
-          <NTag size="small" :type="actionMap[result.result.action].type">
-            {{ actionMap[result.result.action].text }}
+          <NTag
+            size="small"
+            :type="gateActionMeta(result.result.action)?.type ?? 'default'"
+          >
+            {{
+              gateActionMeta(result.result.action)?.label ??
+              result.result.action
+            }}
           </NTag>
           <NText class="tabular">
             置信度 {{ Math.round(result.result.confidence * 100) }}%
