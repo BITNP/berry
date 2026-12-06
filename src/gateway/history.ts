@@ -6,6 +6,38 @@ import { errorMessage } from "../utils/time.ts";
 import type { GatewayDirectory, GatewayTransport } from "./directory.ts";
 import { parseOneBotSegments } from "./segments.ts";
 
+const BRIDGE_PAGE_COUNT = 500;
+const MAX_BRIDGE_PAGES = 60;
+
+interface HistoryAnchor {
+  onebotMessageId: string;
+  sentAt: number;
+}
+
+type HistoryPageResult =
+  | { ok: true; messages: Record<string, unknown>[] }
+  | { ok: false; reason: string };
+
+type ReanchorResult =
+  | { status: "anchored"; cursor: string | undefined }
+  | { status: "reached_start" }
+  | { status: "limit_exceeded"; bridgedPages: number };
+
+const extractRawSentAtMs = (raw: Record<string, unknown>): number | null =>
+  typeof raw.time === "number" && raw.time > 0 ? raw.time * 1000 : null;
+
+function extractRawCursor(raw: Record<string, unknown>): string | null {
+  const value = raw.message_seq ?? raw.message_id;
+
+  if (value === undefined || value === null) {
+    return null;
+  }
+
+  const text = String(value).trim();
+
+  return text || null;
+}
+
 export interface SyncHistoryOptions {
   count?: number;
   maxPages?: number;
@@ -79,11 +111,16 @@ export class GatewayHistorySync {
     const mode = options.mode ?? "latest";
 
     let cursorSeq: string | undefined;
+    let anchor: HistoryAnchor | null = null;
 
     if (mode === "older") {
-      const oldest = await this.#store.messages.oldest(chatKey);
+      const oldest = await this.#store.messages.oldestGatewayMessage(chatKey);
 
       if (oldest) {
+        anchor = {
+          onebotMessageId: oldest.onebotMessageId,
+          sentAt: oldest.sentAt,
+        };
         cursorSeq = oldest.onebotMessageId;
       }
     }
@@ -112,19 +149,23 @@ export class GatewayHistorySync {
     }
 
     for (let page = 0; page < maxPages; page++) {
-      const rawMessages = await this.#fetchHistoryPage(
+      const resolved = await this.#fetchPageWithReanchor(
         kind,
         chatId,
         count,
         cursorSeq,
+        { anchor: page === 0 ? anchor : null },
       );
 
-      if (rawMessages.length === 0) {
+      cursorSeq = resolved.cursorSeq;
+
+      if (resolved.reachedStart || resolved.messages.length === 0) {
         reachedStart = true;
 
         break;
       }
 
+      const rawMessages = resolved.messages;
       const batch = await this.#ingestHistoricalMessages(
         kind,
         chatId,
@@ -151,27 +192,43 @@ export class GatewayHistorySync {
         options.stepBackIfLatestCached &&
         maxPages === 1
       ) {
-        const oldest = await this.#store.messages.oldest(chatKey);
+        const oldest = await this.#store.messages.oldestGatewayMessage(chatKey);
         const stepCursor = oldest?.onebotMessageId;
 
-        if (stepCursor && stepCursor !== cursorSeq) {
-          const olderRaw = await this.#fetchHistoryPage(
+        if (oldest && stepCursor && stepCursor !== cursorSeq) {
+          const initialBridgeCursor =
+            batch.oldestCursor &&
+            batch.oldestSentAt !== null &&
+            batch.oldestSentAt > oldest.sentAt
+              ? batch.oldestCursor
+              : undefined;
+          const olderResolved = await this.#fetchPageWithReanchor(
             kind,
             chatId,
             count,
             stepCursor,
+            {
+              anchor: {
+                onebotMessageId: oldest.onebotMessageId,
+                sentAt: oldest.sentAt,
+              },
+              initialBridgeCursor,
+            },
           );
 
-          if (olderRaw.length === 0) {
+          if (
+            olderResolved.reachedStart ||
+            olderResolved.messages.length === 0
+          ) {
             reachedStart = true;
           } else {
             const olderBatch = await this.#ingestHistoricalMessages(
               kind,
               chatId,
-              olderRaw,
+              olderResolved.messages,
             );
 
-            fetched += olderRaw.length;
+            fetched += olderResolved.messages.length;
             imported += olderBatch.imported;
             pages++;
             recordRange(olderBatch.oldestSentAt, olderBatch.newestSentAt);
@@ -258,12 +315,185 @@ export class GatewayHistorySync {
     await task;
   }
 
+  async #fetchPageWithReanchor(
+    kind: ChatKind,
+    chatId: string,
+    count: number,
+    cursorSeq: string | undefined,
+    options: {
+      anchor: HistoryAnchor | null;
+      initialBridgeCursor?: string;
+    },
+  ): Promise<{
+    messages: Record<string, unknown>[];
+    cursorSeq: string | undefined;
+    reachedStart: boolean;
+  }> {
+    const action =
+      kind === "group" ? "get_group_msg_history" : "get_friend_msg_history";
+    const chatKey = makeChatKey(kind, chatId);
+    const first = await this.#fetchHistoryPage(kind, chatId, count, cursorSeq);
+
+    if (first.ok) {
+      return {
+        messages: first.messages,
+        cursorSeq,
+        reachedStart: first.messages.length === 0,
+      };
+    }
+
+    if (!cursorSeq || !options.anchor) {
+      throw new Error(
+        `Gateway ${action} failed for ${chatKey}: ${first.reason}`,
+      );
+    }
+
+    this.#logger.info("History cursor rejected by gateway, re-anchoring", {
+      chatKey,
+      cursorSeq,
+      reason: first.reason,
+    });
+
+    const reanchor = await this.#reanchorHistoryCursor(
+      kind,
+      chatId,
+      options.anchor,
+      options.initialBridgeCursor,
+    );
+
+    if (reanchor.status === "reached_start") {
+      return { messages: [], cursorSeq, reachedStart: true };
+    }
+
+    if (reanchor.status === "limit_exceeded") {
+      throw new Error(
+        `历史游标 ${cursorSeq} 已失效，向前桥接 ${reanchor.bridgedPages} 页仍未到达本地最早记录（${new Date(options.anchor.sentAt).toISOString()}）`,
+      );
+    }
+
+    const retried = await this.#fetchHistoryPage(
+      kind,
+      chatId,
+      count,
+      reanchor.cursor,
+    );
+
+    if (!retried.ok) {
+      throw new Error(
+        `Gateway ${action} failed after re-anchor for ${chatKey}: ${retried.reason}`,
+      );
+    }
+
+    return {
+      messages: retried.messages,
+      cursorSeq: reanchor.cursor,
+      reachedStart: retried.messages.length === 0,
+    };
+  }
+
+  async #reanchorHistoryCursor(
+    kind: ChatKind,
+    chatId: string,
+    anchor: HistoryAnchor,
+    initialBridgeCursor?: string,
+  ): Promise<ReanchorResult> {
+    const chatKey = makeChatKey(kind, chatId);
+    let bridgeCursor: string | undefined = initialBridgeCursor;
+
+    for (let step = 0; step < MAX_BRIDGE_PAGES; step++) {
+      const page = await this.#fetchHistoryPage(
+        kind,
+        chatId,
+        BRIDGE_PAGE_COUNT,
+        bridgeCursor,
+        { lightweight: true },
+      );
+
+      if (!page.ok) {
+        throw new Error(
+          `Gateway history re-anchor failed for ${chatKey}: ${page.reason}`,
+        );
+      }
+
+      if (page.messages.length === 0) {
+        return { status: "reached_start" };
+      }
+
+      const exactMatch = page.messages.find(
+        (raw) =>
+          String(raw.message_id ?? "") === anchor.onebotMessageId ||
+          String(raw.message_seq ?? "") === anchor.onebotMessageId,
+      );
+
+      if (exactMatch) {
+        const cursor = extractRawCursor(exactMatch);
+
+        if (cursor) {
+          return { status: "anchored", cursor };
+        }
+      }
+
+      let pageOldestSentAt: number | null = null;
+      let pageOldestCursor: string | null = null;
+      let oldestAtOrAfterAnchorSentAt: number | null = null;
+      let oldestAtOrAfterAnchorCursor: string | null = null;
+
+      for (const raw of page.messages) {
+        const sentAt = extractRawSentAtMs(raw);
+        const cursor = extractRawCursor(raw);
+
+        if (!cursor) {
+          continue;
+        }
+
+        if (
+          sentAt !== null &&
+          (pageOldestSentAt === null || sentAt < pageOldestSentAt)
+        ) {
+          pageOldestSentAt = sentAt;
+          pageOldestCursor = cursor;
+        } else {
+          pageOldestCursor ??= cursor;
+        }
+
+        if (
+          sentAt !== null &&
+          sentAt >= anchor.sentAt &&
+          (oldestAtOrAfterAnchorSentAt === null ||
+            sentAt < oldestAtOrAfterAnchorSentAt)
+        ) {
+          oldestAtOrAfterAnchorSentAt = sentAt;
+          oldestAtOrAfterAnchorCursor = cursor;
+        }
+      }
+
+      if (pageOldestSentAt !== null && pageOldestSentAt <= anchor.sentAt) {
+        if (oldestAtOrAfterAnchorCursor) {
+          return { status: "anchored", cursor: oldestAtOrAfterAnchorCursor };
+        }
+
+        return { status: "anchored", cursor: bridgeCursor };
+      }
+
+      if (!pageOldestCursor || pageOldestCursor === bridgeCursor) {
+        return { status: "reached_start" };
+      }
+
+      bridgeCursor = pageOldestCursor;
+    }
+
+    return { status: "limit_exceeded", bridgedPages: MAX_BRIDGE_PAGES };
+  }
+
   async #fetchHistoryPage(
     kind: ChatKind,
     chatId: string,
     count: number,
     cursorSeq?: string,
-  ): Promise<Record<string, unknown>[]> {
+    options: { lightweight?: boolean } = {},
+  ): Promise<HistoryPageResult> {
+    const action =
+      kind === "group" ? "get_group_msg_history" : "get_friend_msg_history";
     const params: Record<string, unknown> = {
       [kind === "group" ? "group_id" : "user_id"]: Number(chatId),
       count: Math.min(500, Math.max(1, count)),
@@ -276,14 +506,32 @@ export class GatewayHistorySync {
       params.reverseOrder = true;
     }
 
+    if (options.lightweight) {
+      params.disable_get_url = true;
+      params.parse_mult_msg = false;
+    }
+
     const { body } = await this.#transport.callAction<
       { messages?: Record<string, unknown>[] } | Record<string, unknown>[]
-    >(
-      kind === "group" ? "get_group_msg_history" : "get_friend_msg_history",
-      params,
-    );
+    >(action, params);
 
-    return Array.isArray(body.data) ? body.data : (body.data?.messages ?? []);
+    if (
+      body.status === "failed" ||
+      (typeof body.retcode === "number" && body.retcode !== 0)
+    ) {
+      const reason =
+        body.message?.trim() ||
+        body.wording?.trim() ||
+        `retcode ${body.retcode ?? "unknown"}`;
+
+      return { ok: false, reason };
+    }
+
+    const messages = Array.isArray(body.data)
+      ? body.data
+      : (body.data?.messages ?? []);
+
+    return { ok: true, messages };
   }
 
   async #ingestHistoricalMessages(

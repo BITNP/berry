@@ -1003,6 +1003,379 @@ test("automatic history warm-up, backward pagination, and chronological ordering
   );
 });
 
+test("syncChatHistory skips synthetic poke cursors, re-anchors expired NapCat short IDs, and surfaces real gateway failures", async (t) => {
+  const tNov18 = Date.parse("2026-11-18T10:00:00.000Z");
+  const tNov19 = Date.parse("2026-11-19T10:00:00.000Z");
+  const tNov20 = Date.parse("2026-11-20T04:33:25.000Z");
+  const tNov25 = Date.parse("2026-11-25T10:00:00.000Z");
+  const tDec06 = Date.parse("2026-12-06T06:00:00.000Z");
+
+  const warmIds = new Set<number>([3001]);
+  const calls: Record<string, unknown>[] = [];
+  let failAll = false;
+  let omitAnchorInBridge = false;
+
+  const gwStub = await startStubServer((req, res, bodyText) => {
+    const body = bodyText
+      ? (JSON.parse(bodyText) as Record<string, unknown>)
+      : {};
+
+    res.setHeader("content-type", "application/json");
+
+    if (req.url?.endsWith("/get_group_msg_history")) {
+      calls.push(body);
+
+      if (failAll) {
+        res.end(
+          JSON.stringify({
+            status: "failed",
+            retcode: 1200,
+            data: null,
+            message: "群不存在",
+          }),
+        );
+
+        return;
+      }
+
+      const seq = body.message_seq;
+
+      if (seq === undefined) {
+        warmIds.add(3001);
+        warmIds.add(2001);
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            retcode: 0,
+            data: {
+              messages: [
+                {
+                  message_id: 2001,
+                  message_seq: 2001,
+                  user_id: 201,
+                  time: Math.floor(tNov25 / 1000),
+                  message: [{ type: "text", data: { text: "11月25日消息" } }],
+                  sender: { card: "同学A" },
+                },
+                {
+                  message_id: 3001,
+                  message_seq: 3001,
+                  user_id: 202,
+                  time: Math.floor(tDec06 / 1000),
+                  message: [
+                    { type: "text", data: { text: "12月6日最新消息" } },
+                  ],
+                  sender: { card: "同学B" },
+                },
+              ],
+            },
+          }),
+        );
+
+        return;
+      }
+
+      const numericSeq = Number(seq);
+
+      if (!warmIds.has(numericSeq)) {
+        res.end(
+          JSON.stringify({
+            status: "failed",
+            retcode: 1200,
+            data: null,
+            message: `消息${String(seq)}不存在`,
+          }),
+        );
+
+        return;
+      }
+
+      if (numericSeq === 2001) {
+        if (omitAnchorInBridge) {
+          warmIds.add(1500);
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              retcode: 0,
+              data: {
+                messages: [
+                  {
+                    message_id: 1500,
+                    message_seq: 1500,
+                    user_id: 203,
+                    time: Math.floor(tNov19 / 1000),
+                    message: [
+                      { type: "text", data: { text: "镜像站11月19日讨论" } },
+                    ],
+                    sender: { card: "同学C" },
+                  },
+                  {
+                    message_id: 2001,
+                    message_seq: 2001,
+                    user_id: 201,
+                    time: Math.floor(tNov25 / 1000),
+                    message: [{ type: "text", data: { text: "11月25日消息" } }],
+                    sender: { card: "同学A" },
+                  },
+                ],
+              },
+            }),
+          );
+
+          return;
+        }
+
+        warmIds.add(1_718_767_016);
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            retcode: 0,
+            data: {
+              messages: [
+                {
+                  message_id: 1_718_767_016,
+                  message_seq: 1_718_767_016,
+                  user_id: 201,
+                  time: Math.floor(tNov20 / 1000),
+                  message: [{ type: "text", data: { text: "11月20日锚点" } }],
+                  sender: { card: "同学A" },
+                },
+                {
+                  message_id: 2001,
+                  message_seq: 2001,
+                  user_id: 201,
+                  time: Math.floor(tNov25 / 1000),
+                  message: [{ type: "text", data: { text: "11月25日消息" } }],
+                  sender: { card: "同学A" },
+                },
+              ],
+            },
+          }),
+        );
+
+        return;
+      }
+
+      if (numericSeq === 1_718_767_016) {
+        warmIds.add(1500);
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            retcode: 0,
+            data: {
+              messages: [
+                {
+                  message_id: 1500,
+                  message_seq: 1500,
+                  user_id: 203,
+                  time: Math.floor(tNov19 / 1000),
+                  message: [
+                    { type: "text", data: { text: "镜像站11月19日讨论" } },
+                  ],
+                  sender: { card: "同学C" },
+                },
+                {
+                  message_id: 1_718_767_016,
+                  message_seq: 1_718_767_016,
+                  user_id: 201,
+                  time: Math.floor(tNov20 / 1000),
+                  message: [{ type: "text", data: { text: "11月20日锚点" } }],
+                  sender: { card: "同学A" },
+                },
+              ],
+            },
+          }),
+        );
+
+        return;
+      }
+
+      if (numericSeq === 1500) {
+        warmIds.add(1400);
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            retcode: 0,
+            data: {
+              messages: [
+                {
+                  message_id: 1400,
+                  message_seq: 1400,
+                  user_id: 204,
+                  time: Math.floor(tNov18 / 1000),
+                  message: [
+                    { type: "text", data: { text: "镜像站11月18日讨论" } },
+                  ],
+                  sender: { card: "同学D" },
+                },
+                {
+                  message_id: 1500,
+                  message_seq: 1500,
+                  user_id: 203,
+                  time: Math.floor(tNov19 / 1000),
+                  message: [
+                    { type: "text", data: { text: "镜像站11月19日讨论" } },
+                  ],
+                  sender: { card: "同学C" },
+                },
+              ],
+            },
+          }),
+        );
+
+        return;
+      }
+
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          retcode: 0,
+          data: {
+            messages: [
+              {
+                message_id: 1400,
+                message_seq: 1400,
+                user_id: 204,
+                time: Math.floor(tNov18 / 1000),
+                message: [
+                  { type: "text", data: { text: "镜像站11月18日讨论" } },
+                ],
+                sender: { card: "同学D" },
+              },
+            ],
+          },
+        }),
+      );
+
+      return;
+    }
+
+    res.end(JSON.stringify({ status: "ok", retcode: 0, data: {} }));
+  }, t);
+
+  const { app } = await createTestBerryApp(
+    {
+      gatewayUrl: gwStub.url,
+      gatewayAccount: "qq",
+      gatewayToken: "gw-tok",
+    },
+    {},
+    t,
+  );
+
+  // Earliest row is a synthetic poke event; oldest real gateway message is 1718767016 (expired in NapCat).
+  await captureText(app, {
+    kind: "group",
+    chatId: "888",
+    id: "poke:group:888:201:1700000000",
+    userId: "201",
+    senderName: "同学A",
+    text: "[戳一戳]",
+    sentAt: tNov20 - 10_000,
+  });
+  await captureText(app, {
+    kind: "group",
+    chatId: "888",
+    id: "1718767016",
+    userId: "201",
+    senderName: "同学A",
+    text: "11月20日锚点",
+    sentAt: tNov20,
+  });
+  await captureText(app, {
+    kind: "group",
+    chatId: "888",
+    id: "2001",
+    userId: "201",
+    senderName: "同学A",
+    text: "11月25日消息",
+    sentAt: tNov25,
+  });
+  await captureText(app, {
+    kind: "group",
+    chatId: "888",
+    id: "3001",
+    userId: "202",
+    senderName: "同学B",
+    text: "12月6日最新消息",
+    sentAt: tDec06,
+  });
+
+  // 1. Expired cursor triggers lightweight bridge -> exact anchor match -> fetches Nov 19 & Nov 18.
+  const older = await app.gateway.syncChatHistory("group", "888", {
+    mode: "older",
+    count: 200,
+    maxPages: 2,
+  });
+
+  assert.equal(older.imported, 2);
+  assert.equal(older.pages, 2);
+  assert.equal(older.oldestSentAt, tNov18);
+  assert.equal(older.reachedStart, false);
+  assert.equal(calls[0]?.message_seq, 1_718_767_016);
+  assert.equal(calls[1]?.message_seq, undefined);
+  assert.equal(calls[1]?.disable_get_url, true);
+  assert.equal(calls[1]?.parse_mult_msg, false);
+  assert.equal(calls[2]?.message_seq, 2001);
+  assert.equal(calls[2]?.disable_get_url, true);
+  assert.equal(calls[3]?.message_seq, 1_718_767_016);
+  assert.equal(calls[3]?.disable_get_url, undefined);
+
+  // 2. When stepBackIfLatestCached hits an expired cursor whose exact anchor is gone, it re-anchors to oldest >= anchor.
+  await captureText(app, {
+    kind: "group",
+    chatId: "889",
+    id: "1718767016",
+    userId: "201",
+    senderName: "同学A",
+    text: "已删除锚点",
+    sentAt: tNov20,
+  });
+  await captureText(app, {
+    kind: "group",
+    chatId: "889",
+    id: "2001",
+    userId: "201",
+    senderName: "同学A",
+    text: "11月25日消息",
+    sentAt: tNov25,
+  });
+  await captureText(app, {
+    kind: "group",
+    chatId: "889",
+    id: "3001",
+    userId: "202",
+    senderName: "同学B",
+    text: "12月6日最新消息",
+    sentAt: tDec06,
+  });
+
+  warmIds.clear();
+  warmIds.add(3001);
+  omitAnchorInBridge = true;
+
+  const stepped = await app.gateway.syncChatHistory("group", "889", {
+    mode: "latest",
+    count: 200,
+    maxPages: 1,
+    stepBackIfLatestCached: true,
+  });
+
+  assert.equal(stepped.imported, 1);
+  assert.equal(stepped.oldestSentAt, tNov19);
+
+  // 3. Real gateway errors throw instead of silently returning reachedStart: true.
+  failAll = true;
+  await assert.rejects(
+    app.gateway.syncChatHistory("group", "888", {
+      mode: "older",
+      count: 200,
+      maxPages: 1,
+    }),
+    /群不存在/,
+  );
+});
+
 test("search_chat_messages supports regex OR, userRef filter, and contextLines; memories support expiresAt and automatic cleanup", async (t) => {
   const { app } = await createTestBerryApp({}, {}, t);
   const baseTs = Date.now() - 60_000;

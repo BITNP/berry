@@ -12,6 +12,7 @@ export interface GatewayEnvelope<T = unknown> {
   retcode?: number;
   data?: T;
   message?: string;
+  wording?: string;
 }
 
 export interface GatewayTransport {

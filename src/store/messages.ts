@@ -162,6 +162,28 @@ export class MessagesStore {
     return row ? decodeMessage(row) : null;
   }
 
+  public async oldestGatewayMessage(
+    chatKey: string,
+  ): Promise<MessageRecord | null> {
+    const row = await this.#database.db
+      .selectFrom("messages")
+      .selectAll()
+      .where("chat_key", "=", chatKey)
+      .where("onebot_message_id", "!=", "0")
+      .where(
+        sql<boolean>`(
+          (onebot_message_id GLOB '[0-9]*' AND onebot_message_id NOT GLOB '*[^0-9]*')
+          OR (onebot_message_id GLOB '-[0-9]*' AND substr(onebot_message_id, 2) NOT GLOB '*[^0-9]*')
+        )`,
+      )
+      .orderBy("sent_at", "asc")
+      .orderBy("id", "asc")
+      .limit(1)
+      .executeTakeFirst();
+
+    return row ? decodeMessage(row) : null;
+  }
+
   public async findByOnebotId(
     chatKey: string,
     onebotMessageId: string,
