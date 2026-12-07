@@ -1777,3 +1777,132 @@ test("tool loop guides mistaken qq_poke calls, paces multi-bubble qq_reply sends
   assert.equal(loopRounds, 3);
   assert.equal(loopRes.units[0]?.kind, "qq_reply");
 });
+
+test("qq_batch invoke hides newer queued messages from recentContext and skips triggers already replied to by bot", async (t) => {
+  const seenRecentTexts: string[][] = [];
+  let llmCalls = 0;
+
+  const llm = await startLlmStub((body) => {
+    llmCalls++;
+    const lastUser = [...body.messages]
+      .reverse()
+      .find((m) => m.role === "user");
+    const payload = JSON.parse(String(lastUser?.content ?? "{}")) as {
+      recentContext?: { text: string }[];
+    };
+
+    seenRecentTexts.push((payload.recentContext ?? []).map((m) => m.text));
+
+    return chatReply(
+      JSON.stringify({
+        units: [{ kind: "qq_reply", text: "干嘛戳我" }],
+      }),
+    );
+  }, t);
+
+  const gw = await startGatewayStub({}, t);
+  const { app } = await createTestBerryApp(
+    {
+      gatewayUrl: gw.url,
+      gatewayAccount: "qq",
+      gatewayToken: "gw-tok",
+    },
+    {
+      bot: { botQQ: "99999", replyPaceMinMs: 0, replyPaceMaxMs: 0 },
+      mainModel: {
+        baseURL: llm.url,
+        apiKey: "test-key",
+        model: "test-main",
+      },
+    },
+    t,
+  );
+
+  const baseTs = Date.now() - 60_000;
+  const prior = await captureText(app, {
+    kind: "group",
+    chatId: "9901",
+    id: "1001",
+    userId: "201",
+    senderName: "甲",
+    text: "前面在聊 Elixir",
+    sentAt: baseTs,
+  });
+  const poke = await captureText(app, {
+    kind: "group",
+    chatId: "9901",
+    id: "poke:group:9901:202:1",
+    userId: "202",
+    senderName: "小树莓",
+    text: "[戳了戳树莓娘]",
+    mentionedBot: true,
+    sentAt: baseTs + 5000,
+  });
+  const laterQuestion = await captureText(app, {
+    kind: "group",
+    chatId: "9901",
+    id: "1002",
+    userId: "202",
+    senderName: "小树莓",
+    text: "@树莓娘 Plug是什么",
+    mentionedBot: true,
+    sentAt: baseTs + 10_000,
+  });
+
+  // 1. Earlier invoke for poke MUST see prior context but NOT the later queued question.
+  const firstRes = await app.agent.invoke({
+    source: "qq_batch",
+    chatKey: "group:9901",
+    kind: "group",
+    chatId: "9901",
+    triggerMessageIds: [poke.message.id],
+    senderId: "202",
+    senderName: "小树莓",
+  });
+
+  assert.equal(firstRes.units.length, 1);
+  assert.equal(llmCalls, 1);
+  assert.ok(seenRecentTexts[0]?.includes(prior.message.text));
+  assert.ok(!seenRecentTexts[0]?.includes(laterQuestion.message.text));
+
+  // 2. If bot already replied quoting laterQuestion (e.g. from an interleaved batch),
+  // a duplicate qq_batch invoke for laterQuestion skips the LLM entirely.
+  await captureText(app, {
+    kind: "group",
+    chatId: "9901",
+    id: "2001",
+    userId: "99999",
+    senderName: "树莓娘",
+    text: "Plug 是 Elixir 处理 HTTP 的最小抽象",
+    isBot: true,
+    replyToMessageId: laterQuestion.message.onebotMessageId,
+    sentAt: baseTs + 15_000,
+  });
+
+  const dupRes = await app.agent.invoke({
+    source: "qq_batch",
+    chatKey: "group:9901",
+    kind: "group",
+    chatId: "9901",
+    triggerMessageIds: [laterQuestion.message.id],
+    senderId: "202",
+    senderName: "小树莓",
+  });
+
+  assert.equal(dupRes.units.length, 0);
+  assert.equal(dupRes.mutated, false);
+  assert.equal(llmCalls, 1);
+
+  // 3. Non-qq_batch follow-ups (e.g. subagent_result) are NOT suppressed by an earlier ack reply.
+  const followUpRes = await app.agent.invoke({
+    source: "subagent_result",
+    chatKey: "group:9901",
+    kind: "group",
+    chatId: "9901",
+    triggerMessageIds: [laterQuestion.message.id],
+    content: "后台分析完成",
+  });
+
+  assert.equal(followUpRes.units.length, 1);
+  assert.equal(llmCalls, 2);
+});

@@ -94,9 +94,27 @@ export class BerryAgent {
         : Promise.resolve(null),
     ]);
 
-    const requestMessages = rawTriggers.filter(
+    let requestMessages = rawTriggers.filter(
       (m) => m.recalledAt === null && m.id > head.afterMessageId,
     );
+
+    if (input.source === "qq_batch" && requestMessages.length > 0) {
+      const existingReplies = await store.messages.findBotRepliesTo(
+        input.chatKey,
+        requestMessages.map((m) => m.onebotMessageId),
+      );
+      const repliedIds = new Set(
+        existingReplies
+          .filter((r) => r.recalledAt === null && r.replyToMessageId)
+          .map((r) => r.replyToMessageId!),
+      );
+
+      if (repliedIds.size > 0) {
+        requestMessages = requestMessages.filter(
+          (m) => !repliedIds.has(m.onebotMessageId),
+        );
+      }
+    }
 
     if (input.source === "qq_batch" && requestMessages.length === 0) {
       return { units: [], mutated: false };
@@ -133,7 +151,12 @@ export class BerryAgent {
       impressionsByUser,
     ] = await Promise.all([
       this.#loadQuotes(input.chatKey, requestMessages, requestIdSet),
-      this.#loadRecent(input, head.afterMessageId, requestIdSet),
+      this.#loadRecent(
+        input,
+        head.afterMessageId,
+        requestMessages,
+        requestIdSet,
+      ),
       Promise.all(
         speakerEntries.map(async ([userId, displayName]) => {
           const identity = await directory.byQQ(userId).catch(() => null);
@@ -551,15 +574,39 @@ export class BerryAgent {
   async #loadRecent(
     input: UnifiedInput,
     afterId: number,
+    requestMessages: readonly MessageRecord[],
     requestIds: ReadonlySet<number>,
   ): Promise<MessageRecord[]> {
     const { store, gateway } = this.#services;
     const limit = requestIds.size === 0 ? 12 : 20 + requestIds.size;
-    let rows = await store.messages.recent(input.chatKey, limit, { afterId });
+    let beforeId: number | undefined;
+
+    if (input.source === "qq_batch" && requestMessages.length > 0) {
+      let latest = requestMessages[0]!;
+
+      for (const msg of requestMessages) {
+        if (
+          msg.sentAt > latest.sentAt ||
+          (msg.sentAt === latest.sentAt && msg.id > latest.id)
+        ) {
+          latest = msg;
+        }
+      }
+
+      beforeId = latest.id;
+    }
+
+    let rows = await store.messages.recent(input.chatKey, limit, {
+      afterId,
+      beforeId,
+    });
 
     if (rows.length < 6 && gateway.configured) {
       await gateway.warmChatHistory(input.kind, input.chatId, 100);
-      rows = await store.messages.recent(input.chatKey, limit, { afterId });
+      rows = await store.messages.recent(input.chatKey, limit, {
+        afterId,
+        beforeId,
+      });
     }
 
     return requestIds.size === 0
