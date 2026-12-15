@@ -59,7 +59,7 @@ export type SubjectNotifyOutcome =
   | { status: "skipped_no_qq" }
   | { status: "accepted"; delivery: DeliveryRecord }
   | { status: "failed"; error: string; delivery: DeliveryRecord }
-  | { status: "indeterminate"; error: string };
+  | { status: "indeterminate"; stage: "directory" | "gateway"; error: string };
 
 const LOGIN_INFO_FAILURE_COOLDOWN_MS = 10_000;
 const NAME_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -119,13 +119,20 @@ export async function notifySubjectByQQ(input: {
   subject: string;
   text: string;
   botQQ: string;
+  fresh?: boolean;
 }): Promise<SubjectNotifyOutcome> {
   let user: DirectoryUser | null;
 
   try {
-    user = await input.directory.bySubject(input.subject);
+    user = await input.directory.bySubject(input.subject, {
+      fresh: input.fresh,
+    });
   } catch (error) {
-    return { status: "indeterminate", error: errorMessage(error) };
+    return {
+      status: "indeterminate",
+      stage: "directory",
+      error: errorMessage(error),
+    };
   }
 
   if (!user?.qq) {
@@ -147,7 +154,11 @@ export async function notifySubjectByQQ(input: {
         }
       : { status: "accepted", delivery };
   } catch (error) {
-    return { status: "indeterminate", error: errorMessage(error) };
+    return {
+      status: "indeterminate",
+      stage: "gateway",
+      error: errorMessage(error),
+    };
   }
 }
 

@@ -18,6 +18,7 @@ import { MessageGatewayClient } from "./gateway/client.ts";
 import { GatewayEventSubscriber } from "./gateway/events.ts";
 import { GuildAutomationRunner } from "./guild/automation.ts";
 import { GuildInternalClient } from "./guild/client.ts";
+import { GuildMentionNotifications } from "./guild/mention-notifications.ts";
 import { IdentityDirectory } from "./identity/keycloak.ts";
 import type { JobCatalog } from "./jobs.ts";
 import { createJobCatalog } from "./jobs.ts";
@@ -44,6 +45,7 @@ export class BerryApp {
   public readonly avatars: AvatarCache;
   public readonly directory: IdentityDirectory;
   public readonly guild: GuildInternalClient;
+  public readonly guildMentions: GuildMentionNotifications;
   public readonly bunko: BunkoClient;
   public readonly bunkoMentions: BunkoMentionNotifications;
   public readonly shortlink: ShortLinkClient;
@@ -86,6 +88,13 @@ export class BerryApp {
     this.avatars = new AvatarCache(store);
     this.directory = new IdentityDirectory(env);
     this.guild = new GuildInternalClient(env);
+    this.guildMentions = new GuildMentionNotifications({
+      guild: this.guild,
+      store,
+      directory: this.directory,
+      gateway: this.gateway,
+      getSettings,
+    });
     this.bunko = new BunkoClient(env);
     this.bunkoMentions = new BunkoMentionNotifications(
       env,
@@ -206,6 +215,7 @@ export class BerryApp {
       instance.worker.start();
       instance.scheduler.start();
       instance.guildAutomation.start();
+      instance.guildMentions.start();
       instance.bunkoMentions.start();
     }
 
@@ -251,6 +261,7 @@ export class BerryApp {
     await this.gatewayEvents.stop();
     this.scheduler.stop();
     await this.guildAutomation.stop();
+    await this.guildMentions.stop();
     await this.bunkoMentions.stop();
     await this.worker.stop();
     await this.media.close();
