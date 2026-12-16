@@ -94,7 +94,9 @@ export class GatewayDispatcher {
           throw new Error("QQ 表情回应仅支持群聊消息，已拦截私聊贴表情");
         }
 
-        const emojiId = resolveReactionEmojiId(unit.emojiId);
+        const allowedIds =
+          await this.#store.reactions.observedEmojiIds(chatKey);
+        const emojiId = resolveReactionEmojiId(unit.emojiId, { allowedIds });
         const { body } = await this.#gateway.callAction("set_msg_emoji_like", {
           message_id: Number.isFinite(Number(unit.messageId))
             ? Number(unit.messageId)

@@ -394,6 +394,8 @@ export async function planOutputUnits(
     return r?.chatKey === target ? r.rawId : undefined;
   }
 
+  const observedReactionsByChat = new Map<ChatKey, Set<string>>();
+
   for (const unit of rawUnits) {
     if (unit.kind === "qq_reaction") {
       const r = resolveMsg(unit.messageId);
@@ -408,13 +410,20 @@ export async function planOutputUnits(
         continue;
       }
 
+      let allowedIds = observedReactionsByChat.get(r.chatKey);
+
+      if (!allowedIds) {
+        allowedIds = await ctx.store.reactions.observedEmojiIds(r.chatKey);
+        observedReactionsByChat.set(r.chatKey, allowedIds);
+      }
+
       try {
         dispatches.push({
           targetChatKey: r.chatKey,
           unit: {
             kind: "qq_reaction",
             messageId: r.rawId,
-            emojiId: resolveReactionEmojiId(unit.emojiId),
+            emojiId: resolveReactionEmojiId(unit.emojiId, { allowedIds }),
             ...(unit.remove ? { remove: true } : {}),
           },
         });

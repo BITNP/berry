@@ -840,6 +840,41 @@ test("QFace catalog, JSON cards & contact desensitization, reactions, bot pause,
   assert.ok(searchQFaceCatalog("西格玛").items.some((i) => i.id === "469"));
   assert.throws(() => resolveReactionEmojiId("🥵"), /不支持的表情回应/);
   assert.throws(() => resolveReactionEmojiId("99999"), /不支持的表情数字 ID/);
+  assert.equal(resolveReactionEmojiId("526"), "526");
+  assert.equal(resolveReactionEmojiId("#526"), "526");
+  assert.equal(resolveReactionEmojiId("[表情: #526]"), "526");
+  assert.equal(
+    resolveReactionEmojiId("🥵", { allowedIds: new Set(["129397"]) }),
+    "129397",
+  );
+  assert.equal(
+    resolveReactionEmojiId("#129397", { allowedIds: new Set(["129397"]) }),
+    "129397",
+  );
+
+  // Dynamic 1-3 digit QFace (#526) and chat-observed Unicode reaction IDs dispatch cleanly.
+  const dynReact = await app.gateway.dispatchUnit(
+    "group:555666",
+    { kind: "qq_reaction", messageId: "ob-react-2", emojiId: "#526" },
+    "999999",
+  );
+
+  assert.equal(dynReact.status, "sent");
+  await app.store.reactions.apply({
+    chatKey: "group:555666",
+    onebotMessageId: "ob-react-2",
+    emojiId: "129397",
+    emojiName: "🥵",
+    userId: "10001",
+    set: true,
+  });
+  const observedReact = await app.gateway.dispatchUnit(
+    "group:555666",
+    { kind: "qq_reaction", messageId: "ob-react-2", emojiId: "🥵" },
+    "999999",
+  );
+
+  assert.equal(observedReact.status, "sent");
 
   // 3) Pause bot, backfill idempotency, and chat_history(window) reactions.
   const admin = await createAdminClient(app);

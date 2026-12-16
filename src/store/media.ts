@@ -219,6 +219,15 @@ export class ReactionsStore {
     }
   }
 
+  public async observedEmojiIds(chatKey: ChatKey): Promise<Set<string>> {
+    const rows = this.#db.all<{ emoji_id: string }>(
+      "SELECT DISTINCT emoji_id FROM message_reactions WHERE chat_key = ?",
+      chatKey,
+    );
+
+    return new Set(rows.map((r) => r.emoji_id));
+  }
+
   public async aggregateForMessages(
     chatKey: ChatKey,
     onebotMessageIds: string[],

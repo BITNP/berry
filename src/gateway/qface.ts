@@ -119,16 +119,27 @@ for (const [id, emoji, name, words = []] of SUPPORTED_UNICODE_REACTIONS) {
   indexEntry({ id, name, emoji, kind: "unicode", associateWords: words });
 }
 
-function extractSupportedUnicodeEmojiCodepoint(text: string): string | null {
+function extractUnicodeEmojiCodepoint(text: string): string | null {
   const base = text.replace(/\uFE0F$/u, "").replace(/\p{Emoji_Modifier}$/u, "");
 
   if (!SINGLE_UNICODE_EMOJI_RE.test(base)) {
     return null;
   }
 
-  const id = String(base.codePointAt(0)!);
+  return String(base.codePointAt(0)!);
+}
 
-  return BY_ID.get(id)?.kind === "unicode" ? id : null;
+function extractSupportedUnicodeEmojiCodepoint(
+  text: string,
+  allowedIds?: ReadonlySet<string>,
+): string | null {
+  const id = extractUnicodeEmojiCodepoint(text);
+
+  if (!id) {
+    return null;
+  }
+
+  return BY_ID.get(id)?.kind === "unicode" || allowedIds?.has(id) ? id : null;
 }
 
 function decodeUnicodeEmojiId(id: string): string | null {
@@ -177,10 +188,13 @@ function stripDecorators(raw: string): string {
       .replace(/^表情\s*[:：]\s*/, "");
   }
 
-  return text.replace(/^\/+/, "").trim();
+  return text.replace(/^[#/]+/, "").trim();
 }
 
-export function resolveReactionEmojiId(input: string): string {
+export function resolveReactionEmojiId(
+  input: string,
+  options?: { allowedIds?: ReadonlySet<string> },
+): string {
   const cleaned = stripDecorators(input);
 
   if (!cleaned) {
@@ -188,7 +202,13 @@ export function resolveReactionEmojiId(input: string): string {
   }
 
   if (/^\d+$/.test(cleaned)) {
-    if (BY_ID.has(cleaned)) {
+    const isDynamicQFace = !cleaned.startsWith("0") && cleaned.length <= 3;
+
+    if (
+      BY_ID.has(cleaned) ||
+      isDynamicQFace ||
+      options?.allowedIds?.has(cleaned)
+    ) {
       return cleaned;
     }
 
@@ -199,7 +219,7 @@ export function resolveReactionEmojiId(input: string): string {
 
   const resolved =
     BY_NAME.get(cleaned.toLowerCase()) ??
-    extractSupportedUnicodeEmojiCodepoint(cleaned);
+    extractSupportedUnicodeEmojiCodepoint(cleaned, options?.allowedIds);
 
   if (resolved) {
     return resolved;
