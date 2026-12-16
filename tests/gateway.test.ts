@@ -843,6 +843,12 @@ test("QFace catalog, JSON cards & contact desensitization, reactions, bot pause,
   assert.equal(resolveReactionEmojiId("526"), "526");
   assert.equal(resolveReactionEmojiId("#526"), "526");
   assert.equal(resolveReactionEmojiId("[表情: #526]"), "526");
+  assert.equal(searchQFaceCatalog("#526").items[0]?.id, "526");
+  assert.equal(
+    searchQFaceCatalog("🥵", 10, { allowedIds: new Set(["129397"]) })
+      .resolvedUnicodeId,
+    "129397",
+  );
   assert.equal(
     resolveReactionEmojiId("🥵", { allowedIds: new Set(["129397"]) }),
     "129397",

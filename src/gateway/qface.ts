@@ -233,6 +233,7 @@ export function resolveReactionEmojiId(
 export function searchQFaceCatalog(
   query = "",
   limit = 30,
+  options?: { allowedIds?: ReadonlySet<string> },
 ): {
   total: number;
   resolvedUnicodeId?: string;
@@ -247,7 +248,8 @@ export function searchQFaceCatalog(
   const capped = Math.min(100, Math.max(1, limit));
   const cleaned = stripDecorators(query);
   const resolvedUnicodeId = cleaned
-    ? (extractSupportedUnicodeEmojiCodepoint(cleaned) ?? undefined)
+    ? (extractSupportedUnicodeEmojiCodepoint(cleaned, options?.allowedIds) ??
+      undefined)
     : undefined;
   const needle = cleaned.toLowerCase();
   const aliasTargetId = needle ? BY_NAME.get(needle) : undefined;
@@ -258,7 +260,34 @@ export function searchQFaceCatalog(
 
     if (unicodeEntry) {
       matched.push(unicodeEntry);
+    } else {
+      const emoji = qfaceName(resolvedUnicodeId);
+
+      matched.push({
+        id: resolvedUnicodeId,
+        name: emoji,
+        emoji,
+        kind: "unicode",
+        associateWords: [],
+      });
     }
+  } else if (
+    cleaned &&
+    /^\d+$/.test(cleaned) &&
+    !BY_ID.has(cleaned) &&
+    ((!cleaned.startsWith("0") && cleaned.length <= 3) ||
+      Boolean(options?.allowedIds?.has(cleaned)))
+  ) {
+    const label = qfaceName(cleaned);
+    const isQFace = !cleaned.startsWith("0") && cleaned.length <= 3;
+
+    matched.push({
+      id: cleaned,
+      name: label,
+      ...(!isQFace && label !== `#${cleaned}` ? { emoji: label } : {}),
+      kind: isQFace ? "qface" : "unicode",
+      associateWords: [],
+    });
   }
 
   for (const entry of ENTRIES) {

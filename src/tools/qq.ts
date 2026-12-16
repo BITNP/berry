@@ -293,8 +293,15 @@ export const searchQqEmojisTool = defineTool({
     },
     { additionalProperties: false },
   ),
-  execute: async (args) =>
-    searchQFaceCatalog(args.query ?? "", args.limit ?? 30),
+  execute: async (args, ctx) => {
+    const allowedIds = await ctx.services.store.reactions.observedEmojiIds(
+      ctx.actor.chatKey,
+    );
+
+    return searchQFaceCatalog(args.query ?? "", args.limit ?? 30, {
+      allowedIds,
+    });
+  },
 });
 
 export const recallMessageTool = defineTool({
