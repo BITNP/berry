@@ -313,6 +313,32 @@ export class GuildInternalClient {
     );
   }
 
+  public async getCommentMentionContext(
+    recipientSubject: string,
+    nodeId: number,
+    commentId: number,
+    signal: AbortSignal,
+  ): Promise<{ nodeTitle: string; senderName: string } | null> {
+    this.assertEnabled();
+    try {
+      return await this.#api<{ nodeTitle: string; senderName: string }>(
+        `/api/internal/nodes/${nodeId}/comments/${commentId}/mention`,
+        { headers: { "X-Act-As-Subject": recipientSubject }, signal },
+      );
+    } catch (error) {
+      if (
+        error instanceof FetchError &&
+        (error.statusCode === 403 ||
+          (error.statusCode === 404 &&
+            error.data?.error === "MENTION_SOURCE_NOT_FOUND"))
+      ) {
+        return null;
+      }
+
+      throw error;
+    }
+  }
+
   public createNode(
     actorSubject: string,
     input: {
